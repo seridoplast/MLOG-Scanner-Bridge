@@ -567,8 +567,9 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
                 if(ZebraPassiveMode.enabled(MlogFocusAccessibilityService.this)){
                     if(intent==null || !ZebraPassiveMode.ACTION.equals(intent.getAction()))return;
                     AccessibilityNodeInfo root=getRootInActiveWindow();if(root==null||root.getPackageName()==null||!ScanCoordinator.TARGET.contentEquals(root.getPackageName()))return;
-                    ScreenInfo screen=inspect(root);String kind=ProductivityPolicy.kind(screen.screen,screen.login||screen.dialog);
+                    ScreenInfo screen=inspect(root);
                     String code=BarcodeCleaner.clean(ScannerProtocol.barcodeRaw(intent));
+                    String kind=ProductivityPolicy.kind(screen.screen,screen.login||screen.dialog,code);
                     if(!screen.login && MlogLoginIdentityPolicy.authenticatedScreen(screen.screen))updateFooterMlogOperator(root);
                     ProductivityLog.Event e=ProductivityLog.capture(MlogFocusAccessibilityService.this,kind,code,"product".equals(kind)?productivityOrderOnScreen(root):"",screen.screen);
                     // Observed physical scan; native DataWedge delivers it to MLOG, no injection.
@@ -603,8 +604,8 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
                         ProductivityLog.Event event=null;
                         try{
                             ScreenInfo productivityScreen=inspect(active);
-                            String kind=ProductivityPolicy.kind(productivityScreen.screen,productivityScreen.login||productivityScreen.dialog);
                             String clean=AdbBarcodePayload.prepare(raw);
+                            String kind=ProductivityPolicy.kind(productivityScreen.screen,productivityScreen.login||productivityScreen.dialog,clean);
                             if(!productivityScreen.login && MlogLoginIdentityPolicy.authenticatedScreen(productivityScreen.screen))
                                 updateFooterMlogOperator(active);
                             // Only physical scans are logged; Central 4.0.1 counts unique barcodes per note.
