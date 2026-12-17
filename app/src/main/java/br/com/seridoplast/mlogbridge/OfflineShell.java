@@ -16,6 +16,7 @@ final class OfflineShell {
     private static final AtomicBoolean probing=new AtomicBoolean();
     private static final Object RPC=new Object();
     private static volatile boolean ready;
+    private static int missedProbes;
     private static volatile Context app;
     private static long lastLaunch=-1;
     private static volatile long lastProbe=-1;
@@ -36,7 +37,10 @@ final class OfflineShell {
         synchronized(RPC){return probe(app);}
     }
     private static boolean probe(Context c){
-        try{ready=LocalAdbBridge.enabled(c)&&call(c,OfflineShellProtocol.PING,1200);}catch(Exception e){ready=false;}
+        boolean ok=false;
+        try{ok=LocalAdbBridge.enabled(c)&&call(c,OfflineShellProtocol.PING,1200);}catch(Exception ignored){}
+        if(ok){ready=true;missedProbes=0;}
+        else if(!LocalAdbBridge.enabled(c)||++missedProbes>=2){ready=false;}
         return ready;
     }
     private static boolean call(Context c,String request,int timeout)throws Exception{
@@ -74,7 +78,7 @@ final class OfflineShell {
     static boolean execute(String request)throws Exception{
         synchronized(RPC){
             Context c=app;if(c==null||!LocalAdbBridge.enabled(c)||!ready)throw new OfflineShellProtocol.BeforeDispatch(new IOException("Serviço local indisponível"));
-            try{return call(c,request,6500);}catch(Exception ex){ready=false;throw ex;}
+            try{return call(c,request,6500);}catch(Exception ex){ready=false;missedProbes=2;throw ex;}
         }
     }
     static void disable(Context c){

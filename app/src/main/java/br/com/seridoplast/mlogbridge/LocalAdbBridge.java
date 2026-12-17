@@ -45,16 +45,14 @@ final class LocalAdbBridge {
     private static final AdbConnectionHealth HEALTH=new AdbConnectionHealth();
     private static volatile boolean validateRequested;
     private static volatile long lastCheck;
+    private static volatile long lastNetworkWake=-30000L;
     private static ScheduledFuture<?> recoveryWake;
     private static synchronized void scheduleRecovery(Context c){
         if(recoveryWake!=null)recoveryWake.cancel(false);
         if(!enabled(c)||pairing!=null||ready())return;
         recoveryWake=WATCH.schedule(()->tick(c),HEALTH.retryDelay()+100L,TimeUnit.MILLISECONDS);
     }
-    // If an OEM kills the agent immediately after parking the socket, retain
-    // the existing transport in that process as a compatibility fallback.
-    private static volatile boolean retainTransport;
-    private static long parkedAt=-1;
+    private static volatile boolean lastLocalReady;
     private static volatile String status="Não pareado";
     private LocalAdbBridge(){}
     static boolean enabled(Context c){return !ZebraPassiveMode.enabled(c) && Build.VERSION.SDK_INT>=30 && prefs(c).getBoolean(PREF,false);}
@@ -71,14 +69,14 @@ final class LocalAdbBridge {
         OfflineShell.tick(c);
         AdbNetworkWatch.start(c);
         boolean local=OfflineShell.ready();
+        if(lastLocalReady&&!local){lastCheck=0;validateRequested=connected;}
+        lastLocalReady=local;
         if(local){
             AdbWifiRecovery.transportHealthy();
             AdbConnectionNotice.clear(c);
             if(!AdbDemandPolicy.needsTransport(true,AdbWifiRecovery.pendingProvision(c),false)){
-                // No network discovery or validation while the local agent is healthy.
-                // Only schedule the one-time parking of an existing ADB socket.
-                if(!transportReady() || retainTransport){lastCheck=0;return;}
-                lastCheck=0;
+                // No discovery, reconnect, probe or intentional disconnect while the local agent is healthy.
+                lastCheck=0;return;
             }
         }
         long now=SystemClock.elapsedRealtime();
@@ -109,7 +107,8 @@ final class LocalAdbBridge {
     }
     static void networkChanged(Context c,boolean available){
         if(ready())return;
-        if(available)wakeIfUnavailable(c);else tick(c);
+        long now=SystemClock.elapsedRealtime();
+        if(available && now-lastNetworkWake>=10_000L){lastNetworkWake=now;wakeIfUnavailable(c);}else tick(c);
     }
     static boolean checking(){return checking.get() || pairing!=null;}
     // Only fixed permission grants, after consent and verified UID 2000. No LAN command path.
@@ -127,7 +126,7 @@ final class LocalAdbBridge {
             PairAttempt current=pairing;
             if(current!=null)finishPair(current,false,"Pareamento cancelado");
             prefs(context).edit().putBoolean(PREF,false).apply();connected=false;status="Desativado";
-            HEALTH.reset();AdbWifiRecovery.transportHealthy();validateRequested=false;retainTransport=false;AdbConnectionNotice.clear(context);
+            HEALTH.reset();AdbWifiRecovery.transportHealthy();validateRequested=false;lastLocalReady=false;AdbConnectionNotice.clear(context);
             OfflineShell.disable(context);
         }
         IO.execute(()->{try{if(manager!=null)manager.disconnect();}catch(Exception ignored){}});
@@ -215,32 +214,20 @@ final class LocalAdbBridge {
         OfflineShell.ensure(c,fixed->command(m,fixed,3500).contains("\n__BRIDGE_RC_0\n"));
     }
     private static void parkIfHealthy(Context c){
-        // On the ADB IO executor, never while an install/command is executing.
-        if(!enabled(c)||pairing!=null||!OfflineShell.ready()||!connected||retainTransport)return;
-        connected=false;validateRequested=false;parkedAt=SystemClock.elapsedRealtime();
-        try{if(manager!=null)manager.disconnect();}catch(Exception ignored){}
-        HEALTH.healthy();status="Serviço local ativo · ADB em espera";
+        // Do not disconnect a healthy transport. Some OEMs kill the detached agent
+        // on ADB disconnect; preserving the session avoids artificial outages.
     }
     private static void ensure(Context c)throws Exception{
         if(!enabled(c) || pairing!=null){connected=false;return;}
         boolean local=OfflineShell.confirm(c);
         if(local){HEALTH.healthy();AdbWifiRecovery.transportHealthy();}
-        else if(AdbDemandPolicy.earlyLoss(parkedAt,SystemClock.elapsedRealtime())){
-            retainTransport=true;parkedAt=-1;
-            android.util.Log.w(TAG,"Firmware interrompeu agente após repouso; mantendo transporte como contingência.");
-        }
         if(!AdbDemandPolicy.needsTransport(local,AdbWifiRecovery.pendingProvision(c),false)){
             parkIfHealthy(c);return;
         }
         if(!local && connected)validateRequested=true;
         try{ensureTransport(c);}catch(Exception ex){
-            // Only a failed attempt to reach ADB can trigger the stale-port recovery.
-            // Do not toggle for an explicit authentication refusal or a live transport.
-            if(!local && !transportReady() && !isAuthorizationFailure(ex)){
-                // A successful request to restart debugging deserves a short retry,
-                // not the backoff accumulated before the Android port was reset.
-                if(AdbWifiRecovery.staleTransportFailed(c))HEALTH.wake();
-            }else AdbWifiRecovery.transportUnavailable();
+            // A stale port triggers rediscovery, never a deliberate debugging OFF/ON.
+            AdbWifiRecovery.transportUnavailable();
             throw ex;
         }finally{parkIfHealthy(c);}
     }

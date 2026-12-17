@@ -134,6 +134,8 @@ public final class MainActivity extends Activity {
             refreshHomeScannerUi();
         }
     };
+    private TextView diagProgress;
+    private static final int CAPTURE_DIAGNOSTIC=40510;
     private boolean isActiveAppScreen(){return !isFinishing() && !isDestroyed();}
     private final Runnable ticker=new Runnable(){
         @Override public void run(){
@@ -159,6 +161,7 @@ public final class MainActivity extends Activity {
             ProductivityLog.tick(MainActivity.this);
             refreshSetupWarning();
             refreshScannerStatus();
+            if(page==2 && diagProgress!=null)diagProgress.setText(DiagnosticRecordingService.progress(MainActivity.this));
             if(page==2 && lastStatus!=null){
                 lastStatus.setText(prefs.getString("last_status","Nenhum diagnostico ainda."));
             }
@@ -352,8 +355,8 @@ public final class MainActivity extends Activity {
         root.addView(sc,new LinearLayout.LayoutParams(-1,0,1));
         footer=row();footer.setPadding(dp(12),dp(9),dp(12),dp(12));
         footer.setBackground(shape(card,0,22));footer.setElevation(dp(10));
-        String[] names={"Início","Ajustes","Diagnóstico","Atualizar"};
-        int[] icons={R.drawable.ui_scan,R.drawable.ui_sliders,R.drawable.ui_pulse,R.drawable.ui_info};
+        String[] names={"Início","Ajustes","Diagnóstico","Atualizar","Estatísticas"};
+        int[] icons={R.drawable.ui_scan,R.drawable.ui_sliders,R.drawable.ui_pulse,R.drawable.ui_info,R.drawable.ui_check_circle};
         for(int i=0;i<names.length;i++){
             final int target=i;
             LinearLayout tab=column();tab.setGravity(Gravity.CENTER);
@@ -374,12 +377,12 @@ public final class MainActivity extends Activity {
             footer.addView(tab,tlp);
         }
         root.addView(footer);
-        githubUpdateStatus=null;adbStatus=null;recoveryStatus=null;preview=null;lastStatus=null;barcodeFormatStatus=null;barcodeArtifactStatus=null;
+        diagProgress=null;githubUpdateStatus=null;adbStatus=null;recoveryStatus=null;preview=null;lastStatus=null;barcodeFormatStatus=null;barcodeArtifactStatus=null;
         barcodeFieldsStatus=null;serviceState=null;adbSettingsStatus=null;scannerConnectionStatus=null;
         scannerConnectionTitle=null;scannerConnectionDot=null;scanHint=null;historyCount=null;
         recentReadsList=null;lastRenderedRead="";setupWarningCard=null;setupWarningLabel=null;
         setupAccessibilityStep=null;setupKeyboardEnabledStep=null;setupKeyboardSelectedStep=null;setupFloatingStep=null;
-        if(page==0)home();else if(page==1)settings();else if(page==2)diagnostic();else about();
+        if(page==0)home();else if(page==1)settings();else if(page==2)diagnostic();else if(page==4)statistics();else about();
     }
     private void show(int p){page=p;displayPage();}
     private void title(String s,String explanation){
@@ -646,13 +649,6 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams st=new LinearLayout.LayoutParams(-1,-2);st.topMargin=dp(10);
         mode.addView(adbSettingsStatus,st);updateAdbUiStatus();
         
-        button(mode,ZebraPassiveMode.enabled(this)?"Zebra: ativado (toque para voltar ao CMX)":"Zebra: ativar modo nativo",false,()->{
-            boolean on=!ZebraPassiveMode.enabled(this);
-            if(on){prefs.edit().putBoolean("zebra_saved_adb",prefs.getBoolean(LocalAdbBridge.PREF,false)).putBoolean(ZebraPassiveMode.PREF,true).putBoolean(AdbScanMode.PREF,false).putBoolean(ZebraImeMode.PREF,false).putBoolean(NativeScannerController.PREF,false).apply();LocalAdbBridge.disable(this);}
-            else {prefs.edit().putBoolean(ZebraPassiveMode.PREF,false).putBoolean(AdbScanMode.PREF,true).putBoolean(NativeScannerController.PREF,true).putBoolean(LocalAdbBridge.PREF,prefs.getBoolean("zebra_saved_adb",false)).apply();NativeScannerController.configure(this);LocalAdbBridge.retry(this);}
-            MlogFocusAccessibilityService svc=MlogFocusAccessibilityService.current();if(svc!=null)svc.prepareAdb();displayPage();
-        });
-        if(ZebraPassiveMode.enabled(this))subtitle(mode,"DataWedge: mantenha saída por teclado para o MLOG e habilite Intent Broadcast br.com.seridoplast.mlogbridge.ZEBRA_SCAN. O Bridge não injeta teclas.");
         button(mode,"Acessibilidade",false,this::openAccessibilitySettings);
         space(mode,7);
         check(mode,"Recuperação por Volume","camera_auto_recovery_v348",true);
@@ -742,6 +738,15 @@ public final class MainActivity extends Activity {
             themes.addView(choice,lp);
         }
         space(appearance,12);appearance.addView(themes);
+        LinearLayout zebra=card();sectionHeader(zebra,R.drawable.ui_scan,"Modo Zebra");
+        button(zebra,ZebraPassiveMode.enabled(this)?"Zebra: ativado (toque para voltar ao CMX)":"Zebra: ativar modo nativo",false,()->{
+            boolean on=!ZebraPassiveMode.enabled(this);
+            if(on){prefs.edit().putBoolean("zebra_saved_adb",prefs.getBoolean(LocalAdbBridge.PREF,false)).putBoolean(ZebraPassiveMode.PREF,true).putBoolean(AdbScanMode.PREF,false).putBoolean(ZebraImeMode.PREF,false).putBoolean(NativeScannerController.PREF,false).apply();LocalAdbBridge.disable(this);}
+            else {prefs.edit().putBoolean(ZebraPassiveMode.PREF,false).putBoolean(AdbScanMode.PREF,true).putBoolean(NativeScannerController.PREF,true).putBoolean(LocalAdbBridge.PREF,prefs.getBoolean("zebra_saved_adb",false)).apply();NativeScannerController.configure(this);LocalAdbBridge.retry(this);}
+            MlogFocusAccessibilityService svc=MlogFocusAccessibilityService.current();if(svc!=null)svc.prepareAdb();displayPage();
+        });
+        if(ZebraPassiveMode.enabled(this))subtitle(zebra,"DataWedge: mantenha saída por teclado para o MLOG e habilite Intent Broadcast br.com.seridoplast.mlogbridge.ZEBRA_SCAN. O Bridge não injeta teclas.");
+
     }
     private void sectionHeader(LinearLayout dest,int drawable,String text){
         LinearLayout h=row();TextView title=label(text,17,ink,true);
@@ -764,17 +769,58 @@ public final class MainActivity extends Activity {
             else toast("Localização precisa é necessária para reconhecer o Wi-Fi autorizado.");
         }
     }
+    private void statistics(){
+        title("Minha produtividade","Bipagens físicas de produto de hoje, pelo login atual.");
+        LinearLayout c=card();final int[] pageNumber={0};TextView output=label(ProductivityLog.stats(this,0),14,ink,false);output.setTextIsSelectable(true);c.addView(output);
+        button(c,"Atualizar estatísticas",false,()->output.setText(ProductivityLog.stats(this,pageNumber[0])));
+        button(c,"Próximos 100 bipes",false,()->{pageNumber[0]++;output.setText(ProductivityLog.stats(this,pageNumber[0]));});
+        button(c,"100 bipes anteriores",false,()->{pageNumber[0]=Math.max(0,pageNumber[0]-1);output.setText(ProductivityLog.stats(this,pageNumber[0]));});
+        subtitle(c,"Válido: incremento observado no MLOG. Sem confirmação e rejeitados não são enviados ao ranking. Itens locais por código/pedido podem diferir de sessões de nota da Central.");
+    }
     private void diagnostic(){
-        title("Diagnóstico","Consulte o estado da última operação.");
-        LinearLayout card=card();card.addView(label("Último evento",17,ink,true));
-        lastStatus=label(prefs.getString("last_status","Nenhum diagnóstico ainda."),14,muted,false);
-        lastStatus.setTextIsSelectable(true);space(card,11);card.addView(lastStatus);
-        button(card,"Copiar diagnóstico",false,()->{
-            android.content.ClipboardManager m=(android.content.ClipboardManager)getSystemService(Context.CLIPBOARD_SERVICE);
-            if(m!=null)m.setPrimaryClip(android.content.ClipData.newPlainText("MLOG Bridge diagnóstico",lastStatus.getText()));
-            toast("Diagnóstico copiado. Não inclui códigos.");
+        title("Diagnóstico","Grave a sessão de trabalho por até 10 minutos.");
+        LinearLayout capture=card();capture.addView(label("Gravação de tela e logs",17,ink,true));
+        diagProgress=label(DiagnosticRecordingService.progress(this),14,muted,false);capture.addView(diagProgress);
+        subtitle(capture,"Sem áudio. Autorize a captura no Android e trabalhe normalmente no MLOG. Não digite senhas nem abra outros aplicativos durante a gravação; prefira compartilhar apenas o MLOG quando disponível.");
+        button(capture,"Iniciar diagnóstico de 10 min",true,()->{
+            if(DiagnosticRecordingService.busy()){toast("Diagnóstico em andamento.");return;}
+            android.media.projection.MediaProjectionManager manager=getSystemService(android.media.projection.MediaProjectionManager.class);
+            if(manager!=null)startActivityForResult(manager.createScreenCaptureIntent(),CAPTURE_DIAGNOSTIC);
         });
-        button(card,"Abrir MLOG",true,this::openMlog);
+        button(capture,"Encerrar gravação",false,()->{
+            if(DiagnosticRecordingService.busy())startService(new Intent(this,DiagnosticRecordingService.class).setAction(DiagnosticRecordingService.STOP));
+            else toast("Nenhuma captura em andamento.");
+        });
+        button(capture,"Abrir MLOG",false,this::openMlog);
+        LinearLayout file=card();file.addView(label("Último ZIP",17,ink,true));
+        subtitle(file,"A cópia mais recente fica no coletor. O envio será tentado ao encontrar uma Central atualizada com HTTPS confiável.");
+        button(file,"Compartilhar / salvar ZIP",false,()->{
+            File f=DiagnosticArchive.latest(this);if(!f.isFile()){toast("Ainda não existe diagnóstico salvo.");return;}
+            Uri uri=FileProvider.getUriForFile(this,getPackageName()+".updates",f);
+            Intent share=new Intent(Intent.ACTION_SEND).setType("application/zip").putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(share,"Salvar ou compartilhar diagnóstico"));
+        });
+        button(file,"Enviar à Central agora",false,()->{DiagnosticArchive.retry(this);toast("Envio solicitado.");});
+        button(file,"Endereço HTTPS (opcional)",false,()->{
+            EditText field=new EditText(this);field.setSingleLine(true);field.setHint("https://192.168.0.250:8443");field.setText(DiagnosticArchive.endpoint(this));
+            new AlertDialog.Builder(this).setTitle("Endereço HTTPS da Central").setMessage("Vazio = mesmo IP descoberto para o painel, porta 8443. Se houver duas placas de rede, use o IP HTTPS do servidor.").setView(field)
+                .setPositiveButton("Salvar",(d,w)->{if(!DiagnosticArchive.setEndpoint(this,field.getText().toString()))toast("Informe uma URL HTTPS com porta.");else{DiagnosticArchive.retry(this);toast("Endereço salvo.");}}).setNegativeButton("Cancelar",null).show();
+        });
+        button(file,"Certificado HTTPS da Central",false,()->{
+            EditText field=new EditText(this);field.setSingleLine(false);field.setHint("SHA-256 (64 caracteres)");field.setText(DiagnosticArchive.pin(this));
+            new AlertDialog.Builder(this).setTitle("Certificado da Central").setMessage("Copie o SHA-256 mostrado na área Diagnósticos da Central. Deixe em branco se o certificado já for confiável pelo Android.").setView(field)
+                .setPositiveButton("Salvar",(d,w)->{if(!DiagnosticArchive.setPin(this,field.getText().toString()))toast("SHA-256 inválido.");else{DiagnosticArchive.retry(this);toast("Certificado salvo.");}}).setNegativeButton("Cancelar",null).show();
+        });
+        LinearLayout last=card();last.addView(label("Último evento",17,ink,true));
+        lastStatus=label(prefs.getString("last_status","Nenhum diagnóstico ainda."),14,muted,false);last.addView(lastStatus);
+    }
+    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
+        super.onActivityResult(requestCode,resultCode,data);
+        if(requestCode==CAPTURE_DIAGNOSTIC&&resultCode==RESULT_OK&&data!=null){
+            Intent start=new Intent(this,DiagnosticRecordingService.class).putExtra("consent",data);
+            try{startForegroundService(start);toast("Diagnóstico iniciado. Abra o MLOG.");}
+            catch(RuntimeException ex){toast("Android não permitiu iniciar a captura.");}
+        }
     }
     private String installedVersionName(){
         try{

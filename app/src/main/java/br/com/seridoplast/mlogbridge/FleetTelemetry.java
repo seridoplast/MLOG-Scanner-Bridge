@@ -10,6 +10,6 @@ final class FleetTelemetry {
     static synchronized void tick(Context c){
         long now=SystemClock.elapsedRealtime();
         if(last!=0 && now-last<5_000L)return;
-        last=now;OrderNotesClient.heartbeat(c.getApplicationContext());
+        last=now;AdbNetworkWatch.start(c);OrderNotesClient.heartbeat(c.getApplicationContext());
     }
 }

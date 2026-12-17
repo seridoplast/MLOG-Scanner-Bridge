@@ -139,6 +139,13 @@ jobs:
           javac -d /tmp/productivity-test app/src/main/java/br/com/seridoplast/mlogbridge/ProductivityPolicy.java tests/ProductivityPolicyTest.java
           java -cp /tmp/productivity-test br.com.seridoplast.mlogbridge.ProductivityPolicyTest
 
+      - name: Testar confirmação visual da produtividade
+        run: |
+          mkdir -p /tmp/bridge-receipt
+          javac -d /tmp/bridge-receipt app/src/main/java/br/com/seridoplast/mlogbridge/{ScanReceiptPolicy,SeparationVisualReceipt,BarcodeErrorDialogPolicy,ProductivityPolicy}.java tests/{ScanReceiptPolicyTest,ProductivityNote410Test}.java
+          java -cp /tmp/bridge-receipt br.com.seridoplast.mlogbridge.ScanReceiptPolicyTest
+          java -cp /tmp/bridge-receipt br.com.seridoplast.mlogbridge.ProductivityNote410Test
+
       - name: Testar regra de Enter e mapeamento de conferencia
         shell: bash
         run: |

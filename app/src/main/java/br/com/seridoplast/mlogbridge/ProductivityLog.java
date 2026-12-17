@@ -20,10 +20,53 @@ final class ProductivityLog extends SQLiteOpenHelper {
     private static final ExecutorService IO=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"bridge-productivity");t.setDaemon(true);return t;});
     private static final AtomicBoolean sending=new AtomicBoolean();
     private static volatile long retryAt;
-    private ProductivityLog(Context c){super(c.getApplicationContext(),"productivity_outbox.db",null,2);}
+    private ProductivityLog(Context c){super(c.getApplicationContext(),"productivity_outbox.db",null,3);}
     private static synchronized ProductivityLog db(Context c){if(instance==null)instance=new ProductivityLog(c);return instance;}
-    @Override public void onCreate(SQLiteDatabase d){d.execSQL("CREATE TABLE events (id TEXT PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, operator TEXT NOT NULL, code TEXT NOT NULL, order_no TEXT NOT NULL, screen TEXT NOT NULL DEFAULT '')");d.execSQL("CREATE INDEX event_time ON events(at,id)");}
-    @Override public void onUpgrade(SQLiteDatabase d,int old,int next){if(old<2)d.execSQL("ALTER TABLE events ADD COLUMN screen TEXT NOT NULL DEFAULT ''");}
+    @Override public void onCreate(SQLiteDatabase d){d.execSQL("CREATE TABLE events (id TEXT PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, operator TEXT NOT NULL, code TEXT NOT NULL, order_no TEXT NOT NULL, screen TEXT NOT NULL DEFAULT '')");d.execSQL("CREATE INDEX event_time ON events(at,id)");createAudit(d);}
+    @Override public void onUpgrade(SQLiteDatabase d,int old,int next){if(old<2)d.execSQL("ALTER TABLE events ADD COLUMN screen TEXT NOT NULL DEFAULT ''");if(old<3)createAudit(d);}
+    private static void createAudit(SQLiteDatabase d){
+        d.execSQL("CREATE TABLE IF NOT EXISTS scan_audit (id TEXT PRIMARY KEY, at INTEGER NOT NULL, operator TEXT NOT NULL, code TEXT NOT NULL, order_no TEXT NOT NULL, result TEXT NOT NULL)");
+        d.execSQL("CREATE INDEX IF NOT EXISTS audit_time ON scan_audit(at)");
+    }
+    static void audit(Context c,Event e,String result){
+        if(e==null || !"product".equals(e.kind))return;
+        try{
+            SQLiteDatabase d=db(c).getWritableDatabase();
+            d.beginTransaction();
+            try{
+                ContentValues v=new ContentValues();v.put("id",e.id);v.put("at",e.at);v.put("operator",e.operator);
+                v.put("code",e.code);v.put("order_no",e.order);v.put("result",result);
+                long newRow=d.insertWithOnConflict("scan_audit",null,v,SQLiteDatabase.CONFLICT_IGNORE);
+                if(newRow!=-1 && "valid".equals(result))d.insertOrThrow("events",null,values(e));
+                d.delete("scan_audit","at<?",new String[]{Long.toString(System.currentTimeMillis()-7L*86400000)});
+                d.setTransactionSuccessful();
+            }finally{d.endTransaction();}
+        }catch(Exception ex){Log.e("BridgeProductivity","Falha ao gravar resultado",ex);}
+    }
+    private static ContentValues values(Event e){
+        ContentValues v=new ContentValues();v.put("id",e.id);v.put("at",e.at);v.put("kind",e.kind);
+        v.put("operator",e.operator);v.put("code",e.code);v.put("order_no",e.order);v.put("screen",e.screen);return v;
+    }
+    static String stats(Context c,int page){
+        java.util.Calendar cal=java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("America/Sao_Paulo"));
+        cal.set(java.util.Calendar.HOUR_OF_DAY,0);cal.set(java.util.Calendar.MINUTE,0);cal.set(java.util.Calendar.SECOND,0);cal.set(java.util.Calendar.MILLISECOND,0);
+        String operator=MlogLoginIdentityPolicy.username(OrderNotesClient.mlogOperator(c));
+        if(operator==null)return "Entre no MLOG para visualizar suas estatísticas de hoje.";
+        String[] args={Long.toString(cal.getTimeInMillis()),operator};
+        try{
+            SQLiteDatabase d=db(c).getReadableDatabase();int total=0,valid=0,rejected=0,unknown=0,unique=0;
+            try(Cursor r=d.rawQuery("SELECT result,COUNT(*) FROM scan_audit WHERE at>=? AND operator=? COLLATE NOCASE GROUP BY result",args)){
+                while(r.moveToNext()){int n=r.getInt(1);total+=n;switch(r.getString(0)){case "valid":valid+=n;break;case "rejected":rejected+=n;break;default:unknown+=n;}}
+            }
+            try(Cursor r=d.rawQuery("SELECT COUNT(*) FROM (SELECT order_no,code FROM scan_audit WHERE at>=? AND operator=? COLLATE NOCASE AND result='valid' GROUP BY order_no,code)",args)){if(r.moveToFirst())unique=r.getInt(0);}
+            StringBuilder b=new StringBuilder("Operador: "+operator+"\n\nItens confirmados (código/pedido): "+unique+"\nBipes de produto: "+total+"\nVálidos: "+valid+"\nRejeitados: "+rejected+"\nSem confirmação: "+unknown+"\n\nBipes de hoje · página "+(page+1));
+            try(Cursor r=d.rawQuery("SELECT code,order_no,result,at FROM scan_audit WHERE at>=? AND operator=? COLLATE NOCASE ORDER BY at DESC LIMIT 100 OFFSET "+(Math.max(0,page)*100),args)){
+                java.text.SimpleDateFormat time=new java.text.SimpleDateFormat("HH:mm:ss",java.util.Locale.ROOT);time.setTimeZone(java.util.TimeZone.getTimeZone("America/Sao_Paulo"));
+                while(r.moveToNext())b.append("\n").append(time.format(new java.util.Date(r.getLong(3)))).append(" · ").append(r.getString(0)).append(" · ").append("valid".equals(r.getString(2))?"Válido":"rejected".equals(r.getString(2))?"Rejeitado":"Sem confirmação").append(" · Pedido ").append(r.getString(1));
+            }
+            return b.toString();
+        }catch(Exception ex){return "Não foi possível consultar a atividade local.";}
+    }
     static final class Event {
         final String id=UUID.randomUUID().toString().replace("-","");
         final long at=System.currentTimeMillis();
@@ -38,7 +81,7 @@ final class ProductivityLog extends SQLiteOpenHelper {
         return new Event(c,kind,code,order,screen);
     }
     static void record(Context c,Event e){
-        if(e==null)return;
+        if(e==null || "product".equals(e.kind))return;
         try{ContentValues v=new ContentValues();v.put("id",e.id);v.put("at",e.at);v.put("kind",e.kind);v.put("operator",e.operator);v.put("code",e.code);v.put("order_no",e.order);v.put("screen",e.screen);
             db(c).getWritableDatabase().insertOrThrow("events",null,v);
         }catch(Exception ex){Log.e("BridgeProductivity","Falha ao gravar evento de produtividade",ex);}

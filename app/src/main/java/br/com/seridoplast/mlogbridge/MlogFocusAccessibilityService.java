@@ -84,6 +84,94 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
     // Protecao adicional se o Android nao entregar ACTION_UP (ex.: bloqueio da tela).
     private static final long LONG_HOLD_MAX_MS=30000L;
 
+    // One pending physical product at a time. Ambiguous overlaps never award points.
+    static final class ReceiptTicket {
+        final ProductivityLog.Event event; final String order; final SeparationVisualReceipt before;
+        final boolean zebra; final long deadline;
+        volatile String result;
+        ReceiptTicket(ProductivityLog.Event event,String order,SeparationVisualReceipt before,boolean zebra){
+            this.event=event;this.order=order;this.before=before;this.zebra=zebra;
+            deadline=SystemClock.elapsedRealtime()+3000L;
+        }
+    }
+    private ReceiptTicket receipt;
+    private long receiptQuarantineUntil;
+    private long lastReceiptEventAt;
+    private SeparationVisualReceipt uniqueReceipt(AccessibilityNodeInfo root){
+        if(root==null)return null;
+        List<AccessibilityNodeInfo> nodes=new ArrayList<>();visit(root,nodes,0);
+        SeparationVisualReceipt found=null;
+        for(AccessibilityNodeInfo n:nodes){
+            if(!n.isVisibleToUser()||n.isPassword()||n.isEditable())continue;
+            SeparationVisualReceipt r=SeparationVisualReceipt.parse(n.getContentDescription());
+            if(r==null)r=SeparationVisualReceipt.parse(n.getText());
+            if(r==null)continue;
+            if(found!=null&&(!found.sameCounters(r)||found.separated!=r.separated||found.fractionated!=r.fractionated))return null;
+            found=r;
+        }
+        return found;
+    }
+    private boolean visibleRejection(AccessibilityNodeInfo root){
+        if(root==null)return false;
+        List<AccessibilityNodeInfo> nodes=new ArrayList<>();visit(root,nodes,0);
+        for(AccessibilityNodeInfo n:nodes)if(n.isVisibleToUser()&&!n.isPassword()&&!n.isEditable()&&
+            (ScanReceiptPolicy.rejection(n.getText())||ScanReceiptPolicy.rejection(n.getContentDescription())))return true;
+        return false;
+    }
+    private ReceiptTicket startReceipt(ProductivityLog.Event e,boolean zebra){
+        if(receipt!=null){observeReceipt(receipt);if(receipt!=null){finishReceipt(receipt,"unconfirmed");receiptQuarantineUntil=SystemClock.elapsedRealtime()+3000L;}}
+        AccessibilityNodeInfo root=mlogRoot();
+        String order=root==null?"":productivityOrderOnScreen(root);
+        SeparationVisualReceipt before=uniqueReceipt(root);
+        ReceiptTicket t=new ReceiptTicket(e,order,before,zebra);
+        if(SystemClock.elapsedRealtime()<receiptQuarantineUntil||root==null||before==null||order.isEmpty()||!order.equals(e.order)||
+            inspect(root).dialog||inspect(root).login||visibleRejection(root)||!e.operator.equalsIgnoreCase(OrderNotesClient.mlogOperator(this))){
+            t.result="unconfirmed";
+            if(zebra){ProductivityLog.audit(this,e,t.result);ProductivityLog.tick(this);}
+            return t;
+        }
+        receipt=t;main.postDelayed(()->pollReceipt(t),100L);return t;
+    }
+    ReceiptTicket beginReceiptOnWorker(ProductivityLog.Event e){
+        java.util.concurrent.FutureTask<ReceiptTicket> task=new java.util.concurrent.FutureTask<>(()->startReceipt(e,false));
+        main.post(task);try{return task.get(800L,java.util.concurrent.TimeUnit.MILLISECONDS);}
+        catch(Exception ex){task.cancel(false);return null;}
+    }
+    private void pollReceipt(ReceiptTicket t){
+        if(receipt!=t)return;observeReceipt(t);
+        if(receipt==t)main.postDelayed(()->pollReceipt(t),100L);
+    }
+    private void observeReceipt(ReceiptTicket t){
+        if(receipt!=t)return;
+        if(SystemClock.elapsedRealtime()>=t.deadline){finishReceipt(t,"unconfirmed");return;}
+        AccessibilityNodeInfo root=mlogRoot();if(root==null)return;
+        if(visibleRejection(root)){finishReceipt(t,"rejected");return;}
+        ScreenInfo screen=inspect(root);
+        if(screen.login||screen.dialog||!screen.screen.equals(t.event.screen)||
+            !t.event.operator.equalsIgnoreCase(OrderNotesClient.mlogOperator(this))){
+            finishReceipt(t,"unconfirmed");return;
+        }
+        String order=productivityOrderOnScreen(root);
+        if(!order.isEmpty()&&!order.equals(t.order)){finishReceipt(t,"unconfirmed");return;}
+        if(ScanReceiptPolicy.confirmed(t.order,order,t.before,uniqueReceipt(root)))finishReceipt(t,"valid");
+    }
+    private void finishReceipt(ReceiptTicket t,String result){
+        if(receipt!=t)return;
+        receipt=null;t.result=result;
+        if("unconfirmed".equals(result))receiptQuarantineUntil=SystemClock.elapsedRealtime()+1200L;
+        if(t.zebra){ProductivityLog.audit(this,t.event,result);ProductivityLog.tick(this);}
+        android.util.Log.i("BridgeReceipt","Resultado "+result+" · "+t.event.screen);
+    }
+    void cancelReceiptOnWorker(ReceiptTicket t){
+        if(t!=null)main.post(()->{if(receipt==t)finishReceipt(t,"unconfirmed");});
+    }
+    static String waitReceipt(ReceiptTicket t){
+        if(t==null)return "unconfirmed";
+        try{while(t.result==null&&SystemClock.elapsedRealtime()<t.deadline+250L)Thread.sleep(35L);}
+        catch(InterruptedException e){Thread.currentThread().interrupt();}
+        return t.result==null?"unconfirmed":t.result;
+    }
+
     private LocalAdbScanClient adbScan;
     // v3.5.5: dois toques validados via ADB no coletor piloto:
     // Volume (648,175) -> 10 ms -> seta do MLOG (55,103), via ADB.
@@ -573,7 +661,10 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
                     if(!screen.login && MlogLoginIdentityPolicy.authenticatedScreen(screen.screen))updateFooterMlogOperator(root);
                     ProductivityLog.Event e=ProductivityLog.capture(MlogFocusAccessibilityService.this,kind,code,"product".equals(kind)?productivityOrderOnScreen(root):"",screen.screen);
                     // Observed physical scan; native DataWedge delivers it to MLOG, no injection.
-                    if(e!=null){lastMlogInteractionAt=SystemClock.elapsedRealtime();ProductivityLog.record(MlogFocusAccessibilityService.this,e);ProductivityLog.tick(MlogFocusAccessibilityService.this);}return;
+                    if(e!=null){lastMlogInteractionAt=SystemClock.elapsedRealtime();
+                        if("product".equals(e.kind))startReceipt(e,true);
+                        else {ProductivityLog.record(MlogFocusAccessibilityService.this,e);ProductivityLog.tick(MlogFocusAccessibilityService.this);}
+                    }return;
                 }
                 if (prefs().getBoolean(AdbScanMode.PREF,false)) {
                     if (intent==null || !DirectScanPolicy.ACTION.equals(intent.getAction()))return;
@@ -763,6 +854,7 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
         // The mode changed while the accessibility service stays alive.
         // Cancel every outstanding old-mode Enter/focus/tap callback before
         // accepting the first privileged barcode. Never replay old reads.
+        if(receipt!=null)finishReceipt(receipt,"unconfirmed");
         main.removeCallbacksAndMessages(null);
         main.post(adbWatchdog);
         main.post(keyboardWindowWatcher);
@@ -1260,6 +1352,11 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
         if(event!=null){
             CharSequence eventPackage=event.getPackageName();
             boolean isMlog=eventPackage!=null && ScanCoordinator.TARGET.contentEquals(eventPackage);
+            if(isMlog&&receipt!=null){
+                for(CharSequence t:event.getText())if(ScanReceiptPolicy.rejection(t)){finishReceipt(receipt,"rejected");break;}
+                long now=SystemClock.elapsedRealtime();
+                if(receipt!=null&&now-lastReceiptEventAt>=60L){lastReceiptEventAt=now;observeReceipt(receipt);}
+            }
             if(event.getEventType()==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventPackage!=null)
                 lastForegroundIsMlog=isMlog;
             if(isMlog && (event.getEventType()==AccessibilityEvent.TYPE_VIEW_CLICKED ||
@@ -3554,6 +3651,7 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
         if(receiverRegistered)try{unregisterReceiver(receiver);}catch(RuntimeException ignored){}
         if(adbScan!=null)adbScan.stop();
         OrderNotesClient.stopBeaconListener();
+        if(receipt!=null)finishReceipt(receipt,"unconfirmed");
         main.removeCallbacksAndMessages(null);
         enterTimer.removeCallbacksAndMessages(null);
         cancelPending();

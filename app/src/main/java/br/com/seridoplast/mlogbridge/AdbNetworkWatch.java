@@ -27,7 +27,7 @@ final class AdbNetworkWatch {
         try{
             cm.registerNetworkCallback(new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
                 new ConnectivityManager.NetworkCallback(){
-                    @Override public void onAvailable(Network n){signal.run();ProductivityLog.networkAvailable(c);}
+                    @Override public void onAvailable(Network n){signal.run();ProductivityLog.networkAvailable(c);OrderNotesClient.heartbeat(c);}
                     @Override public void onLost(Network n){loss.run();}
                 });
             started=true;

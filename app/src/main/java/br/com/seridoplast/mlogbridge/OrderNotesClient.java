@@ -294,6 +294,7 @@ final class OrderNotesClient {
                 else if(!preferred.isEmpty())setDeviceName(app,preferred);
                 boolean recovered=lastGoodAt==0L;lastGoodAt=SystemClock.elapsedRealtime();
                 if(recovered)ProductivityLog.networkAvailable(app);
+                DiagnosticArchive.tick(app);
                 lastProblem="";
                 // Avisos desativados temporariamente. Não confirmar mensagens que não foram exibidas.
                 // ArrayList<Broadcast> messages=new ArrayList<>();
@@ -539,6 +540,7 @@ final class OrderNotesClient {
         connection.setConnectTimeout(2500);connection.setReadTimeout(3500);
         connection.setRequestMethod(method);connection.setRequestProperty("X-Bridge-Token",accessToken);
         connection.setRequestProperty("Accept","application/json");
+        connection.setRequestProperty("Connection","close");
         try{
             if(body!=null){connection.setDoOutput(true);connection.setRequestProperty("Content-Type","application/json");
                 try(OutputStream o=connection.getOutputStream()){o.write(body.toString().getBytes(StandardCharsets.UTF_8));}}
