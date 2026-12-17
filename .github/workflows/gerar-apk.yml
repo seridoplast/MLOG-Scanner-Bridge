@@ -99,6 +99,12 @@ jobs:
           java -cp /tmp/adb-health-test br.com.seridoplast.mlogbridge.AdbConnectionHealthTest
           java -cp /tmp/adb-health-test br.com.seridoplast.mlogbridge.ConnectionNoticePolicyTest
 
+      - name: Testar diagnóstico contínuo e ciclos automáticos
+        run: |
+          mkdir -p /tmp/bridge-diagnostic-policy
+          javac -d /tmp/bridge-diagnostic-policy app/src/main/java/br/com/seridoplast/mlogbridge/{DiagnosticTriggerPolicy,DiagnosticCyclePolicy,DiagnosticRing}.java tests/DiagnosticMonitorPolicyTest.java
+          java -cp /tmp/bridge-diagnostic-policy br.com.seridoplast.mlogbridge.DiagnosticMonitorPolicyTest
+
       - name: Testar ADB sob demanda e contingência do serviço local
         run: |
           mkdir -p /tmp/bridge-adb-demand

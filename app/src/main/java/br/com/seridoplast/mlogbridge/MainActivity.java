@@ -134,7 +134,7 @@ public final class MainActivity extends Activity {
             refreshHomeScannerUi();
         }
     };
-    private TextView diagProgress;
+    private TextView diagProgress,diagAutoStatus,diagZipStatus;
     private static final int CAPTURE_DIAGNOSTIC=40510;
     private boolean isActiveAppScreen(){return !isFinishing() && !isDestroyed();}
     private final Runnable ticker=new Runnable(){
@@ -162,6 +162,8 @@ public final class MainActivity extends Activity {
             refreshSetupWarning();
             refreshScannerStatus();
             if(page==2 && diagProgress!=null)diagProgress.setText(DiagnosticRecordingService.progress(MainActivity.this));
+            if(page==2 && diagAutoStatus!=null)diagAutoStatus.setText(DiagnosticMonitor.status(MainActivity.this));
+            if(page==2 && diagZipStatus!=null)diagZipStatus.setText(DiagnosticArchive.status(MainActivity.this));
             if(page==2 && lastStatus!=null){
                 lastStatus.setText(prefs.getString("last_status","Nenhum diagnostico ainda."));
             }
@@ -377,7 +379,7 @@ public final class MainActivity extends Activity {
             footer.addView(tab,tlp);
         }
         root.addView(footer);
-        diagProgress=null;githubUpdateStatus=null;adbStatus=null;recoveryStatus=null;preview=null;lastStatus=null;barcodeFormatStatus=null;barcodeArtifactStatus=null;
+        diagProgress=null;diagAutoStatus=null;diagZipStatus=null;githubUpdateStatus=null;adbStatus=null;recoveryStatus=null;preview=null;lastStatus=null;barcodeFormatStatus=null;barcodeArtifactStatus=null;
         barcodeFieldsStatus=null;serviceState=null;adbSettingsStatus=null;scannerConnectionStatus=null;
         scannerConnectionTitle=null;scannerConnectionDot=null;scanHint=null;historyCount=null;
         recentReadsList=null;lastRenderedRead="";setupWarningCard=null;setupWarningLabel=null;
@@ -778,22 +780,31 @@ public final class MainActivity extends Activity {
         subtitle(c,"Válido: incremento observado no MLOG. Sem confirmação e rejeitados não são enviados ao ranking. Itens locais por código/pedido podem diferir de sessões de nota da Central.");
     }
     private void diagnostic(){
-        title("Diagnóstico","Grave a sessão de trabalho por até 10 minutos.");
+        title("Diagnóstico","Tela por até 10 minutos e monitoramento contínuo de logs.");
         LinearLayout capture=card();capture.addView(label("Gravação de tela e logs",17,ink,true));
         diagProgress=label(DiagnosticRecordingService.progress(this),14,muted,false);capture.addView(diagProgress);
-        subtitle(capture,"Sem áudio. Autorize a captura no Android e trabalhe normalmente no MLOG. Não digite senhas nem abra outros aplicativos durante a gravação; prefira compartilhar apenas o MLOG quando disponível.");
-        button(capture,"Iniciar diagnóstico de 10 min",true,()->{
+        subtitle(capture,"Entre no MLOG antes de iniciar. Autorize o vídeo sem áudio. Após 10 minutos, a tela deixa de ser gravada e os logs continuam até você encerrar o diagnóstico. Não digite senhas durante a captura.");
+        button(capture,"Iniciar diagnóstico",true,()->{
             if(DiagnosticRecordingService.busy()){toast("Diagnóstico em andamento.");return;}
             android.media.projection.MediaProjectionManager manager=getSystemService(android.media.projection.MediaProjectionManager.class);
             if(manager!=null)startActivityForResult(manager.createScreenCaptureIntent(),CAPTURE_DIAGNOSTIC);
         });
-        button(capture,"Encerrar gravação",false,()->{
+        button(capture,"Encerrar diagnóstico",false,()->{
             if(DiagnosticRecordingService.busy())startService(new Intent(this,DiagnosticRecordingService.class).setAction(DiagnosticRecordingService.STOP));
-            else toast("Nenhuma captura em andamento.");
+            else toast("Nenhum diagnóstico manual em andamento.");
         });
         button(capture,"Abrir MLOG",false,this::openMlog);
+        LinearLayout auto=card();auto.addView(label("Diagnóstico automático",17,ink,true));
+        diagAutoStatus=label(DiagnosticMonitor.status(this),14,muted,false);auto.addView(diagAutoStatus);
+        subtitle(auto,"Detecta quedas do Wi-Fi, ADB, depuração e Central. Salva logs na primeira queda, recuperação e próxima queda. Não grava tela sem autorização.");
+        android.widget.Switch autoSwitch=new android.widget.Switch(this);
+        autoSwitch.setText("Monitorar desconexões");autoSwitch.setTextColor(ink);
+        autoSwitch.setChecked(DiagnosticMonitor.enabled(this));
+        autoSwitch.setOnCheckedChangeListener((v,on)->DiagnosticMonitor.setEnabled(this,on));auto.addView(autoSwitch);
+        button(auto,"Encerrar monitoramento automático",false,()->{if(autoSwitch.isChecked())autoSwitch.setChecked(false);else DiagnosticMonitor.setEnabled(this,false);toast("Monitoramento automático desativado.");});
         LinearLayout file=card();file.addView(label("Último ZIP",17,ink,true));
-        subtitle(file,"A cópia mais recente fica no coletor. O envio será tentado ao encontrar uma Central atualizada com HTTPS confiável.");
+        subtitle(file,"A cópia mais recente fica no coletor e é substituída pelo próximo diagnóstico. O envio será tentado ao encontrar a Central com HTTPS confiável.");
+        diagZipStatus=label(DiagnosticArchive.status(this),14,muted,false);file.addView(diagZipStatus);
         button(file,"Compartilhar / salvar ZIP",false,()->{
             File f=DiagnosticArchive.latest(this);if(!f.isFile()){toast("Ainda não existe diagnóstico salvo.");return;}
             Uri uri=FileProvider.getUriForFile(this,getPackageName()+".updates",f);

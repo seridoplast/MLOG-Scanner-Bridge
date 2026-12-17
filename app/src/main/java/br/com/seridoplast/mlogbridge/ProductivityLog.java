@@ -38,6 +38,7 @@ final class ProductivityLog extends SQLiteOpenHelper {
                 v.put("code",e.code);v.put("order_no",e.order);v.put("result",result);
                 long newRow=d.insertWithOnConflict("scan_audit",null,v,SQLiteDatabase.CONFLICT_IGNORE);
                 if(newRow!=-1 && "valid".equals(result))d.insertOrThrow("events",null,values(e));
+                if(newRow!=-1)Log.i("BridgeProductivity","Bipe auditado: "+result+" · "+e.screen);
                 d.delete("scan_audit","at<?",new String[]{Long.toString(System.currentTimeMillis()-7L*86400000)});
                 d.setTransactionSuccessful();
             }finally{d.endTransaction();}
@@ -109,9 +110,10 @@ final class ProductivityLog extends SQLiteOpenHelper {
                     JSONArray ack=response.optJSONArray("accepted");if(ack==null || ack.length()==0)throw new java.io.IOException("Sem confirmação de produtividade");
                     java.util.HashSet<String> sent=new java.util.HashSet<>();for(int i=0;i<events.length();i++)sent.add(events.getJSONObject(i).getString("id"));
                     d.beginTransaction();try{for(int i=0;i<ack.length();i++){String id=ack.optString(i,"");if(sent.contains(id))d.delete("events","id=?",new String[]{id});}d.setTransactionSuccessful();}finally{d.endTransaction();}
+                    Log.i("BridgeProductivity","Central confirmou "+ack.length()+" eventos de "+events.length()+" enviados.");
                 }
                 retryAt=SystemClock.elapsedRealtime()+5000;
-            }catch(Exception ex){retryAt=SystemClock.elapsedRealtime()+5000;}
+            }catch(Exception ex){retryAt=SystemClock.elapsedRealtime()+5000;Log.w("BridgeProductivity","Envio pendente: "+ex.getClass().getSimpleName());}
             finally{sending.set(false);}
         });
     }

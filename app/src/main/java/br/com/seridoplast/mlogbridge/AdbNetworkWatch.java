@@ -27,14 +27,14 @@ final class AdbNetworkWatch {
         try{
             cm.registerNetworkCallback(new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
                 new ConnectivityManager.NetworkCallback(){
-                    @Override public void onAvailable(Network n){signal.run();ProductivityLog.networkAvailable(c);OrderNotesClient.heartbeat(c);}
-                    @Override public void onLost(Network n){loss.run();}
+                    @Override public void onAvailable(Network n){DiagnosticMonitor.networkEvent(c,"rede Wi-Fi disponível");signal.run();ProductivityLog.networkAvailable(c);OrderNotesClient.heartbeat(c);}
+                    @Override public void onLost(Network n){DiagnosticMonitor.networkEvent(c,"rede Wi-Fi perdida");loss.run();}
                 });
             started=true;
         }catch(RuntimeException ignored){}
         if(started)try{
             c.getContentResolver().registerContentObserver(Settings.Global.getUriFor("adb_wifi_enabled"),false,
-                new ContentObserver(MAIN){@Override public void onChange(boolean selfChange){if(AdbWifiRecovery.wifiDebugOn(c))signal.run();else loss.run();}});
+                new ContentObserver(MAIN){@Override public void onChange(boolean selfChange){boolean on=AdbWifiRecovery.wifiDebugOn(c);DiagnosticMonitor.debugChanged(c,on);if(on)signal.run();else loss.run();}});
         }catch(RuntimeException ignored){}
     }
 }

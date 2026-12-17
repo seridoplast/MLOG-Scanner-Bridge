@@ -242,6 +242,8 @@ final class OrderNotesClient {
             }
             // Discovery uses a separate 15-second backoff.
             // Always retry the saved address, independent of broadcast discovery.
+            long heartbeatStarted=SystemClock.elapsedRealtime();
+            boolean heartbeatSucceeded=false;
             try{
                 JSONObject body=new JSONObject();
                 body.put("id",deviceId(app));body.put("name",deviceName(app));body.put("order",LAST_ORDER);
@@ -293,6 +295,7 @@ final class OrderNotesClient {
                 if(data.optBoolean("resetName",false)) app.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE).edit().remove(PREF_DEVICE_NAME).apply();
                 else if(!preferred.isEmpty())setDeviceName(app,preferred);
                 boolean recovered=lastGoodAt==0L;lastGoodAt=SystemClock.elapsedRealtime();
+                heartbeatSucceeded=true;DiagnosticMonitor.centralResult(app,true,lastGoodAt-heartbeatStarted,"");
                 if(recovered)ProductivityLog.networkAvailable(app);
                 DiagnosticArchive.tick(app);
                 lastProblem="";
@@ -313,6 +316,7 @@ final class OrderNotesClient {
             }catch(Exception ex){
                 // A previous PC IP or key may have changed. Retry LAN discovery.
                 lastGoodAt=0L;
+                if(!heartbeatSucceeded)DiagnosticMonitor.centralResult(app,false,SystemClock.elapsedRealtime()-heartbeatStarted,ex.getClass().getSimpleName());
                 lastProblem="Servidor não responde; nova tentativa automática.";
                 if(canDiscoverAgain())discover(app,true,null);
             }

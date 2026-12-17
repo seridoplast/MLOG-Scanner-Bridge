@@ -9,6 +9,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <queries>
         <package android:name="com.targetsistemas.target_mlog2" />
         <package android:name="com.hikrobotics.pdaservice" />
@@ -31,7 +32,9 @@
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths" />
         </provider>
-        <service android:name=".DiagnosticRecordingService" android:exported="false" android:foregroundServiceType="mediaProjection" />
+        <service android:name=".DiagnosticRecordingService" android:exported="false" android:foregroundServiceType="mediaProjection|specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User initiated continuous diagnostic log monitoring until explicitly stopped, after temporary screen capture" />
+        </service>
         <service android:name=".LocalAdbPairService" android:exported="false" android:foregroundServiceType="shortService" />
         <receiver android:name=".BridgeBootReceiver" android:enabled="true" android:exported="false">
             <intent-filter>

@@ -22,6 +22,7 @@ final class DiagnosticArchive {
     private static final String PIN="diagnostic_cert_sha256", SENT="diagnostic_sent", STATE="diagnostic_state", ENDPOINT="diagnostic_https_endpoint";
     private static final ExecutorService IO=Executors.newSingleThreadExecutor();
     private static final AtomicBoolean uploading=new AtomicBoolean();
+    private static final Object ARCHIVE_LOCK=new Object();
     private static volatile long lastAttempt=-300000L;
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE);}
     static File dir(Context c){File d=new File(c.getFilesDir(),"diagnosticos");d.mkdirs();return d;}
@@ -54,6 +55,7 @@ final class DiagnosticArchive {
         File tmp=new File(dir(c),"diagnostico.tmp");
         try {
             try(ZipOutputStream out=new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))){
+                out.setLevel(java.util.zip.Deflater.BEST_SPEED);
                 out.putNextEntry(new ZipEntry("resumo.txt"));out.write(summary.getBytes(java.nio.charset.StandardCharsets.UTF_8));out.closeEntry();
                 for(File f:new File[]{video,log,telemetry}){
                     if(f==null||!f.isFile()||f.length()==0)continue;
@@ -63,24 +65,35 @@ final class DiagnosticArchive {
                 }
             }
             if(tmp.length()>MAX_ZIP)throw new IOException("Limite do diagnóstico excedido");
-            try{Files.move(tmp.toPath(),latest(c).toPath(),StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);}
-            catch(java.nio.file.AtomicMoveNotSupportedException e){Files.move(tmp.toPath(),latest(c).toPath(),StandardCopyOption.REPLACE_EXISTING);}
-            prefs(c).edit().remove(SENT).apply();
-            status(c,"ZIP salvo no coletor · aguardando envio à Central.");lastAttempt=-300000L;
+            synchronized(ARCHIVE_LOCK){
+                try{Files.move(tmp.toPath(),latest(c).toPath(),StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);}
+                catch(java.nio.file.AtomicMoveNotSupportedException e){Files.move(tmp.toPath(),latest(c).toPath(),StandardCopyOption.REPLACE_EXISTING);}
+                prefs(c).edit().remove(SENT).putString("diagnostic_generation",java.util.UUID.randomUUID().toString()).apply();
+                status(c,"ZIP salvo no coletor · aguardando envio à Central.");lastAttempt=-300000L;
+            }
         }finally{tmp.delete();}
     }
+    private static String archiveId(Context c){return prefs(c).getString("diagnostic_generation",latest(c).lastModified()+":"+latest(c).length());}
     static void retry(Context c){lastAttempt=-300000L;tick(c);}
     static void tick(Context context){
         Context c=context.getApplicationContext();
         if(DiagnosticRecordingService.busy()||!latest(c).isFile()||!OrderNotesClient.configured(c))return;
-        String id=latest(c).lastModified()+":"+latest(c).length();
+        String id; synchronized(ARCHIVE_LOCK){id=archiveId(c);}
         if(id.equals(prefs(c).getString(SENT,""))||SystemClock.elapsedRealtime()-lastAttempt<300000L)return;
         if(!uploading.compareAndSet(false,true))return;
         lastAttempt=SystemClock.elapsedRealtime();
         IO.execute(()->{
-            HttpsURLConnection conn=null;
+            HttpsURLConnection conn=null;FileInputStream snapshot=null;
             try{
-                File f=latest(c);long length=f.length();if(length<=0||length>MAX_ZIP)throw new IOException("ZIP inválido");
+                long length;
+                synchronized(ARCHIVE_LOCK){
+                    if(!id.equals(archiveId(c))){lastAttempt=-300000L;return;}
+                    File f=latest(c);length=f.length();
+                    if(length<=0||length>MAX_ZIP)throw new IOException("ZIP inválido");
+                    // Open the exact revision while the replacement is locked. The
+                    // file descriptor remains valid even if a new checkpoint replaces the path.
+                    snapshot=new FileInputStream(f);
+                }
                 URI saved=new URI(OrderNotesClient.base(c));
                 URI target=endpoint(c).isEmpty()?new URI("https",null,saved.getHost(),8443,null,null,null):new URI(endpoint(c));
                 URI url=new URI("https",null,target.getHost(),target.getPort(),"/api/device/diagnostics","id="+OrderNotesClient.deviceId(c),null);
@@ -102,16 +115,20 @@ final class DiagnosticArchive {
                 conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(5000);conn.setReadTimeout(30000);
                 conn.setRequestMethod("POST");conn.setRequestProperty("X-Bridge-Token",OrderNotesClient.token(c));
                 conn.setRequestProperty("Content-Type","application/zip");conn.setDoOutput(true);conn.setFixedLengthStreamingMode(length);
-                try(InputStream in=new FileInputStream(f);OutputStream out=conn.getOutputStream()){byte[] b=new byte[32768];int n;while((n=in.read(b))!=-1)out.write(b,0,n);}
+                try(OutputStream out=conn.getOutputStream()){byte[] b=new byte[32768];int n;while((n=snapshot.read(b))!=-1)out.write(b,0,n);}
                 int response=conn.getResponseCode();
                 if(response!=200)throw new IOException("Central HTTP "+response);
-                try(InputStream in=conn.getInputStream()){byte[] buf=new byte[1024];int n=in.read(buf);if(n<=0||!new org.json.JSONObject(new String(buf,0,n,java.nio.charset.StandardCharsets.UTF_8)).optBoolean("ok"))throw new IOException("Sem confirmação");}
-                if(id.equals(f.lastModified()+":"+f.length())){
-                    prefs(c).edit().putString(SENT,id).apply();status(c,"Último diagnóstico enviado à Central. Cópia local mantida.");
+                try(InputStream in=conn.getInputStream();ByteArrayOutputStream body=new ByteArrayOutputStream()){
+                    byte[] buf=new byte[1024];int n;
+                    while((n=in.read(buf))!=-1){if(body.size()+n>4096)throw new IOException("Resposta inválida");body.write(buf,0,n);}
+                    if(!new org.json.JSONObject(new String(body.toByteArray(),java.nio.charset.StandardCharsets.UTF_8)).optBoolean("ok"))throw new IOException("Sem confirmação");
                 }
+                synchronized(ARCHIVE_LOCK){if(id.equals(archiveId(c))){
+                    prefs(c).edit().putString(SENT,id).apply();status(c,"Último diagnóstico enviado à Central. Cópia local mantida.");
+                }}
             }catch(Exception e){
-                status(c,e instanceof SSLException?"ZIP salvo · configure o certificado HTTPS da Central.":"ZIP salvo · Central indisponível ou antiga. Nova tentativa automática.");
-            }finally{if(conn!=null)conn.disconnect();uploading.set(false);}
+                synchronized(ARCHIVE_LOCK){if(id.equals(archiveId(c)))status(c,e instanceof SSLException?"ZIP salvo · configure o certificado HTTPS da Central.":"ZIP salvo · Central indisponível ou antiga. Nova tentativa automática.");}
+            }finally{if(snapshot!=null)try{snapshot.close();}catch(IOException ignored){}if(conn!=null)conn.disconnect();uploading.set(false);}
         });
     }
 }
