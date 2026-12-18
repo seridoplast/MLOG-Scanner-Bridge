@@ -104,6 +104,9 @@ jobs:
           mkdir -p /tmp/bridge-diagnostic-policy
           javac -d /tmp/bridge-diagnostic-policy app/src/main/java/br/com/seridoplast/mlogbridge/{DiagnosticTriggerPolicy,DiagnosticCyclePolicy,DiagnosticRing}.java tests/DiagnosticMonitorPolicyTest.java
           java -cp /tmp/bridge-diagnostic-policy br.com.seridoplast.mlogbridge.DiagnosticMonitorPolicyTest
+          mkdir -p /tmp/bridge-resilience-407
+          javac -d /tmp/bridge-resilience-407 app/src/main/java/br/com/seridoplast/mlogbridge/{AgentRecoveryPolicy,CentralConnectionPolicy,DiagnosticRing,DiagnosticJournal}.java tests/Resilience407Test.java
+          java -cp /tmp/bridge-resilience-407 br.com.seridoplast.mlogbridge.Resilience407Test
 
       - name: Testar ADB sob demanda e contingência do serviço local
         run: |

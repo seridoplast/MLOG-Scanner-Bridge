@@ -46,11 +46,15 @@ final class LocalAdbBridge {
     private static volatile boolean validateRequested;
     private static volatile long lastCheck;
     private static volatile long lastNetworkWake=-30000L;
+    private static final AtomicBoolean recoveryUrgent=new AtomicBoolean();
     private static ScheduledFuture<?> recoveryWake;
     private static synchronized void scheduleRecovery(Context c){
         if(recoveryWake!=null)recoveryWake.cancel(false);
-        if(!enabled(c)||pairing!=null||ready())return;
-        recoveryWake=WATCH.schedule(()->tick(c),HEALTH.retryDelay()+100L,TimeUnit.MILLISECONDS);
+        if(!enabled(c)||pairing!=null||OfflineShell.ready())return;
+        boolean urgent=recoveryUrgent.getAndSet(false);
+        if(urgent)lastCheck=0;
+        long delay=urgent?250L:transportReady()?OfflineShell.retryDelay()+100L:HEALTH.retryDelay()+100L;
+        recoveryWake=WATCH.schedule(()->tick(c),delay,TimeUnit.MILLISECONDS);
     }
     private static volatile boolean lastLocalReady;
     private static volatile String status="Não pareado";
@@ -69,7 +73,7 @@ final class LocalAdbBridge {
         OfflineShell.tick(c);
         AdbNetworkWatch.start(c);
         boolean local=OfflineShell.ready();
-        if(lastLocalReady&&!local){lastCheck=0;validateRequested=connected;}
+        if(lastLocalReady&&!local){lastCheck=0;HEALTH.wake();}
         lastLocalReady=local;
         if(local){
             AdbWifiRecovery.transportHealthy();
@@ -80,11 +84,12 @@ final class LocalAdbBridge {
             }
         }
         long now=SystemClock.elapsedRealtime();
-        if(lastCheck!=0 && now-lastCheck<(transportReady() && !validateRequested?30_000L:HEALTH.retryDelay()))return;
+        long delay=transportReady()&&!validateRequested?(local?30_000L:OfflineShell.retryDelay()):HEALTH.retryDelay();
+        if(lastCheck!=0 && now-lastCheck<delay)return;
         if(!checking.compareAndSet(false,true))return;
-        lastCheck=now;
+        recoveryUrgent.set(false);lastCheck=now;
         IO.execute(()->{
-            try{ensure(c);}catch(Exception | LinkageError ex){if(pairing==null)connectionFailure(ex);}
+            try{ensure(c);}catch(Exception | LinkageError ex){if(pairing==null){connectionFailure(ex);DiagnosticMonitor.backendResult(c,"Transporte ADB",false,"falha "+ex.getClass().getSimpleName());}}
             finally{
                 try{if(enabled(c) && pairing==null){
                     if(!ready()){HEALTH.lost(SystemClock.elapsedRealtime());HEALTH.retryFailed();lastCheck=SystemClock.elapsedRealtime();}
@@ -96,6 +101,29 @@ final class LocalAdbBridge {
                     scheduleRecovery(c);
                 }
             }
+        });
+    }
+    // A refused local socket is a real agent loss. Queue recovery immediately,
+    // even if the transport is still available, without replaying the failed scan.
+    static void agentUnavailable(Context context,String reason){
+        Context c=context.getApplicationContext();
+        android.util.Log.w(TAG,"Agente local perdido: "+reason);
+        DiagnosticMonitor.backendResult(c,"Agente local",false,"perda: "+reason);
+        WATCH.execute(()->{
+            if(!enabled(c)||pairing!=null||OfflineShell.ready())return;
+            HEALTH.wake();lastCheck=0;recoveryUrgent.set(true);
+            if(!checking.get())tick(c);
+        });
+    }
+    static void debugStateChanged(Context context,boolean on){
+        Context c=context.getApplicationContext();
+        if(!enabled(c)||pairing!=null||OfflineShell.ready())return;
+        // React to the actual Android settings event independently of the 10s
+        // Wi-Fi callback debounce. A healthy local agent is never interrupted.
+        WATCH.execute(()->{
+            if(!enabled(c)||pairing!=null||OfflineShell.ready())return;
+            if(on){HEALTH.wake();lastCheck=0;recoveryUrgent.set(true);if(!checking.get())tick(c);}
+            else if(!ready()){lastCheck=0;if(!checking.get())tick(c);}
         });
     }
     static void retry(Context c){lastCheck=0;tick(c);}
@@ -126,7 +154,7 @@ final class LocalAdbBridge {
             PairAttempt current=pairing;
             if(current!=null)finishPair(current,false,"Pareamento cancelado");
             prefs(context).edit().putBoolean(PREF,false).apply();connected=false;status="Desativado";
-            HEALTH.reset();AdbWifiRecovery.transportHealthy();validateRequested=false;lastLocalReady=false;AdbConnectionNotice.clear(context);
+            HEALTH.reset();recoveryUrgent.set(false);AdbWifiRecovery.transportHealthy();validateRequested=false;lastLocalReady=false;AdbConnectionNotice.clear(context);
             OfflineShell.disable(context);
         }
         IO.execute(()->{try{if(manager!=null)manager.disconnect();}catch(Exception ignored){}});
@@ -208,7 +236,7 @@ final class LocalAdbBridge {
     }
     private static void markConnected(Context c,Manager m){
         connected=enabled(c)&&pairing==null;
-        if(connected){validateRequested=false;HEALTH.healthy();AdbWifiRecovery.transportHealthy();status="Conectado";provisionRecovery(c,m);startOffline(c,m);}
+        if(connected){validateRequested=false;HEALTH.healthy();AdbWifiRecovery.transportHealthy();status="Conectado";DiagnosticMonitor.backendResult(c,"Transporte ADB",true,"transporte autenticado");provisionRecovery(c,m);startOffline(c,m);}
     }
     private static void startOffline(Context c,Manager m){
         OfflineShell.ensure(c,fixed->command(m,fixed,3500).contains("\n__BRIDGE_RC_0\n"));
@@ -224,7 +252,7 @@ final class LocalAdbBridge {
         if(!AdbDemandPolicy.needsTransport(local,AdbWifiRecovery.pendingProvision(c),false)){
             parkIfHealthy(c);return;
         }
-        if(!local && connected)validateRequested=true;
+        // Local-agent loss alone does not invalidate an authenticated transport.
         try{ensureTransport(c);}catch(Exception ex){
             // A stale port triggers rediscovery, never a deliberate debugging OFF/ON.
             AdbWifiRecovery.transportUnavailable();
@@ -264,7 +292,8 @@ final class LocalAdbBridge {
         if(m!=null){try{m.disconnect();}catch(Exception ignored){}}
         if(!AdbWifiRecovery.wifiDebugOn(c)){
             AdbWifiRecovery.transportUnavailable();
-            AdbWifiRecovery.recoverIfNeeded(c);
+            boolean requested=AdbWifiRecovery.recoverIfNeeded(c);
+            if(requested)DiagnosticMonitor.critical(c,"Depuração Wi-Fi: reativação solicitada");
             if(!AdbWifiRecovery.wifiDebugOn(c)){
                 status="Depuração Wi-Fi desligada · "+AdbWifiRecovery.status(c);return;
             }
@@ -284,19 +313,21 @@ final class LocalAdbBridge {
                 prefs(c).edit().putInt(PORT,current).putString(HOST,saved).apply();
             }
         }
-        if(!m.isConnected() && old>0 && old!=current){
-            tryEndpoint(m,"127.0.0.1",old);
-        }
-        if(!m.isConnected() && old>0 && old!=current && !"127.0.0.1".equals(saved)){
-            tryEndpoint(m,saved,old);
-        }
         if(!m.isConnected()){
             java.net.InetSocketAddress discovered=discover(c);
-            if(discovered==null){android.util.Log.w(TAG,"Sem porta ADB local após descoberta mDNS · "+AdbWifiRecovery.status(c));throw new IOException("Porta ADB não anunciada");}
-            String host=discovered.getAddress().getHostAddress();
-            if(tryEndpoint(m,host,discovered.getPort()))
-                prefs(c).edit().putInt(PORT,discovered.getPort()).putString(HOST,host).apply();
+            if(discovered!=null){
+                String host=discovered.getAddress().getHostAddress();
+                DiagnosticMonitor.critical(c,"Porta ADB descoberta pelo mDNS");
+                if(tryEndpoint(m,host,discovered.getPort()))
+                    prefs(c).edit().putInt(PORT,discovered.getPort()).putString(HOST,host).apply();
+            }
         }
+        if(!m.isConnected()&&old>0&&old!=current){
+            DiagnosticMonitor.critical(c,"mDNS sem conexão; tentativa na porta ADB anteriormente autenticada");
+            tryEndpoint(m,"127.0.0.1",old);
+            if(!m.isConnected()&&!"127.0.0.1".equals(saved))tryEndpoint(m,saved,old);
+        }
+        if(!m.isConnected())DiagnosticMonitor.critical(c,"Sem porta ADB local confirmada após descoberta");
         if(!m.isConnected())throw new IOException("Transporte ADB indisponível");
         if(!verifiedShell(m))throw new IOException("ADB não autorizado");
         android.util.Log.i(TAG,"Transporte ADB local autenticado; inicializando agente quando necessário.");

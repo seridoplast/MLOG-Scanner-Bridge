@@ -26,7 +26,7 @@ final class DiagnosticMonitor {
     private static final AtomicBoolean started=new AtomicBoolean();
     private static final DiagnosticTriggerPolicy policy=new DiagnosticTriggerPolicy();
     private static final DiagnosticCyclePolicy cycles=new DiagnosticCyclePolicy();
-    private static final Map<String,Long> outageTimes=new HashMap<>();
+    private static final Map<String,Long> outageTimes=new HashMap<>(),lastCriticalAttempt=new HashMap<>();
     private static final DiagnosticRing events=new DiagnosticRing(700_000), bridge=new DiagnosticRing(1_500_000);
     private static volatile boolean manual, automatic;
     private static volatile long sessionStart;
@@ -39,6 +39,10 @@ final class DiagnosticMonitor {
     private static volatile long activeGeneration;
     private static volatile String detail="";
     private static Context app;
+    private static DiagnosticJournal journal;
+    private static long beatOk,beatFail,valid,rejected,unconfirmed,losses,recoveries;
+    private static void resetCounts(){beatOk=beatFail=valid=rejected=unconfirmed=losses=recoveries=0;}
+    private static boolean sessionActive(){return manual||automatic;}
     private DiagnosticMonitor(){}
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE);}
     static boolean enabled(Context c){return prefs(c).getBoolean(AUTO,true);}
@@ -52,6 +56,7 @@ final class DiagnosticMonitor {
     static synchronized void start(Context c){
         if(!started.compareAndSet(false,true))return;
         app=c.getApplicationContext();
+        journal=new DiagnosticJournal(DiagnosticArchive.dir(app),96*1024);
         IO.scheduleWithFixedDelay(()->{try{sample();}catch(RuntimeException ex){event("Amostra indisponível: "+ex.getClass().getSimpleName());}},0,5,TimeUnit.SECONDS);
     }
     static void setEnabled(Context c,boolean value){
@@ -68,7 +73,7 @@ final class DiagnosticMonitor {
         IO.execute(()->{
             if(automatic){checkpoint("Encerrado para iniciar sessão manual",null);automatic=false;}
             cycles.reset();
-            stopLogs();bridge.clear();events.clear();manual=true;sessionStart=SystemClock.elapsedRealtime();
+            stopLogs();bridge.clear();events.clear();manual=true;sessionStart=SystemClock.elapsedRealtime();resetCounts();
             detail="sessão manual";event("Diagnóstico manual iniciado; vídeo autorizado pelo operador");startLogs();
             sample();
         });
@@ -94,8 +99,24 @@ final class DiagnosticMonitor {
         start(c);IO.execute(()->{
             centralRtt=duration;centralResult=success?"OK":problem;
             if(success)centralSuccess=SystemClock.elapsedRealtime();
-            if(manual||automatic)event("Central heartbeat "+centralResult+" em "+duration+" ms");
+            if(sessionActive()){if(success)beatOk++;else beatFail++;event("Central heartbeat "+centralResult+" em "+duration+" ms");}
             observe("Central",OrderNotesClient.configured(app),success);
+        });
+    }
+    static void scanResult(Context c,String result){
+        start(c);IO.execute(()->{if(sessionActive()){if("valid".equals(result))valid++;else if("rejected".equals(result))rejected++;else unconfirmed++;}});
+    }
+    static void critical(Context c,String message){start(c);IO.execute(()->attemptLine(message));}
+    private static void attemptLine(String message){
+        long now=SystemClock.elapsedRealtime();Long last=lastCriticalAttempt.get(message);
+        // Preserve real state transitions even during prolonged failed retries.
+        if(last==null||now-last>=300_000L){lastCriticalAttempt.put(message,now);criticalLine(message);}
+        else event(message);
+    }
+    static void backendResult(Context c,String source,boolean healthy,String reason){
+        start(c);IO.execute(()->{
+            boolean monitored=LocalAdbBridge.enabled(app)&&!LocalAdbBridge.pairing();
+            if(monitored){attemptLine(source+": "+reason);observe(source,true,healthy);}
         });
     }
     static void networkEvent(Context c,String indication){start(c);IO.execute(()->event("Rede/Android: "+indication));}
@@ -107,6 +128,12 @@ final class DiagnosticMonitor {
     }
     private static String timestamp(){return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z",Locale.ROOT).format(new Date());}
     private static void event(String msg){if(app!=null&&(enabled(app)||manual||automatic))events.add(timestamp()+" | uptime="+SystemClock.elapsedRealtime()+" | "+msg);}
+    private static void criticalLine(String msg){
+        if(app==null||(!enabled(app)&&!sessionActive()))return;
+        String line=timestamp()+" | uptime="+SystemClock.elapsedRealtime()+" | "+msg;
+        events.add(line);
+        try{journal.append(line);}catch(IOException e){event("Diário crítico indisponível: "+e.getClass().getSimpleName());}
+    }
     private static void observe(String source,boolean enabled,boolean healthy){
         if(!enabled)outageTimes.remove(source);
         DiagnosticTriggerPolicy.Change change=policy.observe(source,enabled,healthy);
@@ -115,20 +142,21 @@ final class DiagnosticMonitor {
         String message=(change==DiagnosticTriggerPolicy.Change.LOSS?"DESCONEXÃO: ":"RECUPERAÇÃO: ")+source;
         if(change==DiagnosticTriggerPolicy.Change.LOSS)outageTimes.put(source,observed);
         else{Long loss=outageTimes.remove(source);if(loss!=null)message+=" · duração observada="+(observed-loss)+" ms";}
-        event(message);
+        criticalLine(message);
+        if(sessionActive()){if(change==DiagnosticTriggerPolicy.Change.LOSS)losses++;else recoveries++;}
         if(manual||DiagnosticRecordingService.busy())return;
         if(!enabled(app))return;
         if(change==DiagnosticTriggerPolicy.Change.LOSS){
             long now=observed;
             DiagnosticCyclePolicy.Action action=cycles.loss(source,now);
             if(!automatic){
-                automatic=true;sessionStart=now;detail=source;startLogs();
+                automatic=true;sessionStart=now;resetCounts();losses=1;detail=source;startLogs();
                 checkpoint("Primeira desconexão automática: "+source,null);
             }else if(action==DiagnosticCyclePolicy.Action.ROTATE){
                 // The prior episode is closed by the next distinct outage. Begin
                 // the new episode immediately, preserving the closing marker in both.
                 checkpoint("Nova desconexão detectada: "+source,null);
-                events.clear();bridge.clear();sessionStart=now;detail=source;event(message);
+                events.clear();bridge.clear();sessionStart=now;resetCounts();losses=1;detail=source;event(message);
             }else{detail=detail+", "+source;event("Ocorrência correlacionada à mesma queda");}
         }else if(automatic){detail="recuperado: "+source;checkpoint("Recuperação: "+source,null);}
     }
@@ -136,6 +164,7 @@ final class DiagnosticMonitor {
         Context c=app;if(c==null||(!enabled(c)&&!manual&&!automatic))return;
         boolean adb=LocalAdbBridge.enabled(c)&&!LocalAdbBridge.pairing();
         boolean debugging=AdbWifiRecovery.wifiDebugOn(c);
+        DiagnosticRecordingService.checkDeadline();
         boolean wifi=false, known=false;
         String wifiData="WiFi=indisponível";
         try{
@@ -170,6 +199,7 @@ final class DiagnosticMonitor {
         event(state);
         observe("Wi-Fi",known,wifi);
         observe("ADB operacional",adb,LocalAdbBridge.ready());
+        observe("Agente local",adb,OfflineShell.ready());
         observe("Transporte ADB",adb,LocalAdbBridge.transportReady());
         observe("Depuração Wi-Fi",adb,debugging);
         if(!OrderNotesClient.configured(c))observe("Central",false,false);
@@ -208,15 +238,30 @@ final class DiagnosticMonitor {
         File log=new File(dir,"bridge.log"), state=new File(dir,"estado.log");
         lastCheckpoint=SystemClock.elapsedRealtime();
         try{
-            String trace=bridge.snapshot();write(log,trace.isEmpty()?"Sem eventos logcat capturados até este ponto.\n":trace);write(state,events.snapshot());
+            String trace=bridge.snapshot();write(log,trace.isEmpty()?"Sem eventos logcat capturados até este ponto.\n":trace);String critical="";
+            try{critical=journal.snapshot();}catch(IOException e){critical="Diário indisponível: "+e.getClass().getSimpleName()+"\n";}
+            write(state,"=== HISTÓRICO CRÍTICO PERSISTENTE (inclui sessões anteriores) ===\n"+critical+"\n=== ESTADO RECENTE ===\n"+events.snapshot());
+            long videoMs=videoDuration(video);
+            boolean includeVideo=videoMs>0&&video.length()<=65L*1024*1024;
             String version=c.getPackageManager().getPackageInfo(c.getPackageName(),0).versionName;
             String summary="MLOG Bridge "+version+"\nModo: "+(manual?"manual":"automático")+"\nDuração ms: "+Math.max(0,SystemClock.elapsedRealtime()-sessionStart)
                 +"\nResultado: "+reason+"\nColetor: "+OrderNotesClient.deviceName(c)+"\nAndroid: "+Build.VERSION.RELEASE+"\nModelo: "+Build.MODEL
-                +"\nVídeo: "+(video!=null&&video.isFile()?"presente":"ausente")+"\nSem áudio. Logs em buffer rotativo; preserva os registros recentes.\n";
-            DiagnosticArchive.finish(c,video,log,state,summary);
+                +"\nVídeo: "+(includeVideo?"presente; duração real do MP4="+videoMs+" ms":"ausente ou inválido")
+                +"\nHeartbeats durante a sessão: OK="+beatOk+"; falhas="+beatFail
+                +"\nTransições durante a sessão: perdas="+losses+"; recuperações="+recoveries
+                +"\nBipes de produto auditados durante a sessão: válidos="+valid+"; rejeitados="+rejected+"; sem confirmação="+unconfirmed
+                +"\nSem áudio. Estado recente em buffer rotativo; histórico crítico persistente limitado a 192 KiB. A duração do vídeo pode ser menor se o Android suspender ou bloquear a captura.\n";
+            DiagnosticArchive.finish(c,includeVideo?video:null,log,state,summary);
             if(!manual)DiagnosticArchive.retry(c);
         }catch(Exception ex){DiagnosticArchive.status(c,"Falha ao salvar diagnóstico · ZIP anterior preservado ("+ex.getClass().getSimpleName()+").");}
         finally{log.delete();state.delete();}
+    }
+    private static long videoDuration(File file){
+        if(file==null||!file.isFile()||file.length()==0)return -1;
+        android.media.MediaMetadataRetriever retriever=new android.media.MediaMetadataRetriever();
+        try{retriever.setDataSource(file.getAbsolutePath());return Long.parseLong(retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION));}
+        catch(Exception e){return -1;}
+        finally{try{retriever.release();}catch(Exception ignored){}}
     }
     private static void write(File file,String text)throws IOException{
         try(OutputStream out=new FileOutputStream(file)){out.write(text.getBytes(StandardCharsets.UTF_8));}

@@ -34,7 +34,7 @@ final class AdbNetworkWatch {
         }catch(RuntimeException ignored){}
         if(started)try{
             c.getContentResolver().registerContentObserver(Settings.Global.getUriFor("adb_wifi_enabled"),false,
-                new ContentObserver(MAIN){@Override public void onChange(boolean selfChange){boolean on=AdbWifiRecovery.wifiDebugOn(c);DiagnosticMonitor.debugChanged(c,on);if(on)signal.run();else loss.run();}});
+                new ContentObserver(MAIN){@Override public void onChange(boolean selfChange){boolean on=AdbWifiRecovery.wifiDebugOn(c);DiagnosticMonitor.debugChanged(c,on);LocalAdbBridge.debugStateChanged(c,on);if(on)signal.run();else loss.run();}});
         }catch(RuntimeException ignored){}
     }
 }

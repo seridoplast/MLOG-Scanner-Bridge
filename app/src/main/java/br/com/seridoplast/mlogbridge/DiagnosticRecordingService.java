@@ -25,6 +25,12 @@ public final class DiagnosticRecordingService extends Service {
     private static final AtomicBoolean active=new AtomicBoolean();
     private static volatile long started;
     private static volatile boolean videoRunning;
+    private static volatile DiagnosticRecordingService current;
+    static void checkDeadline(){
+        DiagnosticRecordingService service=current;
+        if(service!=null&&videoRunning&&SystemClock.elapsedRealtime()-started>=DURATION)
+            service.main.post(()->service.endVideo("Limite de 10 minutos atingido"));
+    }
     private final Handler main=new Handler(Looper.getMainLooper());
     private MediaProjection projection;
     private MediaRecorder recorder;
@@ -63,7 +69,7 @@ public final class DiagnosticRecordingService extends Service {
         }catch(RuntimeException ex){
             active.set(false);DiagnosticArchive.status(this,"Android não permitiu iniciar o diagnóstico manual.");stopSelf();return START_NOT_STICKY;
         }
-        DiagnosticMonitor.beginManual(this);manualStarted=true;
+        current=this;DiagnosticMonitor.beginManual(this);manualStarted=true;
         try{
             Intent consent=Build.VERSION.SDK_INT>=33?intent.getParcelableExtra("consent",Intent.class):intent.getParcelableExtra("consent");
             if(consent==null)throw new IllegalStateException("Consentimento ausente");
@@ -79,22 +85,22 @@ public final class DiagnosticRecordingService extends Service {
             recorder=new MediaRecorder();recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
             recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
             recorder.setVideoSize(w,h);recorder.setVideoFrameRate(8);recorder.setVideoEncodingBitRate(320000);
-            recorder.setMaxFileSize(65L*1024*1024);recorder.setOutputFile(video.getAbsolutePath());
-            recorder.setOnInfoListener((r,what,extra)->{if(what==MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED)main.post(()->endVideo("Limite de espaço do vídeo atingido"));});
+            recorder.setMaxDuration((int)DURATION);recorder.setMaxFileSize(64L*1024*1024);recorder.setOutputFile(video.getAbsolutePath());
+            recorder.setOnInfoListener((r,what,extra)->{if(what==MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED)main.post(()->endVideo("Limite de espaço do vídeo atingido"));else if(what==MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED)main.post(()->endVideo("Limite de 10 minutos atingido"));});
             recorder.setOnErrorListener((r,what,extra)->main.post(()->endVideo("Erro do gravador")));
             recorder.prepare();display=projection.createVirtualDisplay("BridgeDiagnostic",w,h,dm.densityDpi,DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,recorder.getSurface(),null,main);
             recorder.start();recorderStarted=true;started=SystemClock.elapsedRealtime();videoRunning=true;
-            main.postDelayed(()->endVideo("10 minutos de vídeo concluídos"),DURATION);
+            main.postDelayed(()->endVideo("Limite de 10 minutos atingido"),DURATION);
         }catch(Exception ex){endVideo("Falha ao iniciar captura: "+ex.getClass().getSimpleName());}
         return START_NOT_STICKY;
     }
     private void endVideo(String reason){
         if(videoClosed||!active.get())return;
-        videoClosed=true;videoRunning=false;videoResult=reason;
+        videoClosed=true;videoRunning=false;videoResult=reason+(recorderStarted?" · janela de captura="+(SystemClock.elapsedRealtime()-started)+" ms":"");
         main.removeCallbacksAndMessages(null);
         if(recorder!=null){
             try{if(recorderStarted)recorder.stop();else if(video!=null)video.delete();}
-            catch(Exception ex){if(video!=null)video.delete();videoResult+=" (arquivo de vídeo indisponível)";}
+            catch(Exception ex){videoResult+=" (encerramento do gravador; MP4 será validado)";}
             try{recorder.release();}catch(Exception ignored){}recorder=null;
         }
         if(display!=null){display.release();display=null;}
@@ -106,7 +112,7 @@ public final class DiagnosticRecordingService extends Service {
         }
     }
     private void finish(String reason){
-        if(finishing||!active.get())return;finishing=true;
+        if(finishing||!active.get())return;finishing=true;current=null;
         if(!videoClosed)endVideo(reason);
         if(manualStarted){
             DiagnosticMonitor.finishManual(this,video,reason+" · vídeo: "+videoResult,()->{

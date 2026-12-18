@@ -33,15 +33,17 @@ final class ProductivityLog extends SQLiteOpenHelper {
         try{
             SQLiteDatabase d=db(c).getWritableDatabase();
             d.beginTransaction();
+            boolean recorded=false;
             try{
                 ContentValues v=new ContentValues();v.put("id",e.id);v.put("at",e.at);v.put("operator",e.operator);
                 v.put("code",e.code);v.put("order_no",e.order);v.put("result",result);
-                long newRow=d.insertWithOnConflict("scan_audit",null,v,SQLiteDatabase.CONFLICT_IGNORE);
+                long newRow=d.insertWithOnConflict("scan_audit",null,v,SQLiteDatabase.CONFLICT_IGNORE);recorded=newRow!=-1;
                 if(newRow!=-1 && "valid".equals(result))d.insertOrThrow("events",null,values(e));
                 if(newRow!=-1)Log.i("BridgeProductivity","Bipe auditado: "+result+" · "+e.screen);
                 d.delete("scan_audit","at<?",new String[]{Long.toString(System.currentTimeMillis()-7L*86400000)});
                 d.setTransactionSuccessful();
             }finally{d.endTransaction();}
+            if(recorded)DiagnosticMonitor.scanResult(c,result);
         }catch(Exception ex){Log.e("BridgeProductivity","Falha ao gravar resultado",ex);}
     }
     private static ContentValues values(Event e){

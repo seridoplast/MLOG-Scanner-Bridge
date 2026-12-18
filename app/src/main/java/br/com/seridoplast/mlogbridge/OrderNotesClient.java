@@ -54,6 +54,7 @@ final class OrderNotesClient {
     private static volatile MulticastSocket beaconSocket;
     private static final AtomicBoolean HEARTBEAT_RUNNING=new AtomicBoolean();
     private static volatile long lastGoodAt=0L;
+    private static volatile boolean lastHeartbeatFailed;
     private static volatile long lastDiscoveryAt=0L;
     // Discovery is independent of saved-address retries.
     private static boolean canDiscoverAgain(){
@@ -173,9 +174,12 @@ final class OrderNotesClient {
         });
     }
     static String connectionStatus(Context c){
-        if(configured(c)&&lastGoodAt>0 && SystemClock.elapsedRealtime()-lastGoodAt<45000L)
-            return "Conectado: "+base(c);
-        return "Desconectado · "+lastProblem;
+        switch(CentralConnectionPolicy.state(configured(c),lastGoodAt>0?SystemClock.elapsedRealtime()-lastGoodAt:-1L,lastHeartbeatFailed)){
+            case CONNECTED:return "Conectado: "+base(c);
+            case DISCONNECTED:return "Desconectado · "+lastProblem;
+            case WAITING:return "Aguardando resposta da Central";
+            default:return "Central não configurada";
+        }
     }
     /** Escuta anúncios sem credenciais; descobre o endereço novo por UDP unicast. */
     static void startBeaconListener(Context c){
@@ -295,7 +299,7 @@ final class OrderNotesClient {
                 if(data.optBoolean("resetName",false)) app.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE).edit().remove(PREF_DEVICE_NAME).apply();
                 else if(!preferred.isEmpty())setDeviceName(app,preferred);
                 boolean recovered=lastGoodAt==0L;lastGoodAt=SystemClock.elapsedRealtime();
-                heartbeatSucceeded=true;DiagnosticMonitor.centralResult(app,true,lastGoodAt-heartbeatStarted,"");
+                heartbeatSucceeded=true;lastHeartbeatFailed=false;DiagnosticMonitor.centralResult(app,true,lastGoodAt-heartbeatStarted,"");
                 if(recovered)ProductivityLog.networkAvailable(app);
                 DiagnosticArchive.tick(app);
                 lastProblem="";
@@ -315,10 +319,11 @@ final class OrderNotesClient {
                 if(commands!=null)processPanelCommands(app,commands);
             }catch(Exception ex){
                 // A previous PC IP or key may have changed. Retry LAN discovery.
-                lastGoodAt=0L;
-                if(!heartbeatSucceeded)DiagnosticMonitor.centralResult(app,false,SystemClock.elapsedRealtime()-heartbeatStarted,ex.getClass().getSimpleName());
-                lastProblem="Servidor não responde; nova tentativa automática.";
-                if(canDiscoverAgain())discover(app,true,null);
+                if(!heartbeatSucceeded){
+                    lastGoodAt=0L;lastHeartbeatFailed=true;lastProblem="Servidor não responde; nova tentativa automática.";
+                    DiagnosticMonitor.centralResult(app,false,SystemClock.elapsedRealtime()-heartbeatStarted,ex.getClass().getSimpleName());
+                    if(canDiscoverAgain())discover(app,true,null);
+                }else android.util.Log.w("MLOGBridge","Falha ao processar resposta da Central: "+ex.getClass().getSimpleName());
             }
         }finally{HEARTBEAT_RUNNING.set(false);}});
     }
@@ -439,7 +444,7 @@ final class OrderNotesClient {
                             JSONObject ping=requestAt(host,key,"GET","/api/ping",null);
                             if(!ping.optBoolean("ok",false))continue;
                             saveConnection(app,host,key,deviceName(app));
-                            lastGoodAt=SystemClock.elapsedRealtime();
+                            lastGoodAt=SystemClock.elapsedRealtime();lastHeartbeatFailed=false;
                             lastProblem="";
                             if(!LAST_ORDER.isEmpty())observedOrder(app,LAST_ORDER);
                             return true;
@@ -472,6 +477,7 @@ final class OrderNotesClient {
         if(!validHost(host)||key==null||!key.trim().matches("[a-fA-F0-9]{64}"))throw new IllegalArgumentException("Informe URL http://IP-ou-NOME:8765 da rede local e a chave de 64 caracteres.");
         String device=deviceName==null?"":deviceName.trim();
         if(device.length()>80 || device.contains("\n") || device.contains("\r"))throw new IllegalArgumentException("Nome do coletor deve ter até 80 caracteres.");
+        if(!host.trim().equals(base(c))||!key.trim().equals(token(c))){lastGoodAt=0;lastHeartbeatFailed=false;}
         c.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE).edit().putString(PREF_HOST,host.trim()).putString(PREF_KEY,key.trim()).putString(PREF_DEVICE_NAME,device).apply();
         GENERATION.incrementAndGet();
     }

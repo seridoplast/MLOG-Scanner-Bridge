@@ -84,86 +84,165 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
     // Protecao adicional se o Android nao entregar ACTION_UP (ex.: bloqueio da tela).
     private static final long LONG_HOLD_MAX_MS=30000L;
 
-    // One pending physical product at a time. Ambiguous overlaps never award points.
+    // One physical dispatch at a time in ADB mode. No ambiguous overlap earns points.
     static final class ReceiptTicket {
         final ProductivityLog.Event event; final String order; final SeparationVisualReceipt before;
-        final boolean zebra; final long deadline;
-        volatile String result;
+        final boolean zebra; volatile long deadline; volatile boolean armed;
+        volatile boolean blockDispatch;
+        boolean explicitCompletion; long differentCardAt;
+        volatile String result,reason;
         ReceiptTicket(ProductivityLog.Event event,String order,SeparationVisualReceipt before,boolean zebra){
             this.event=event;this.order=order;this.before=before;this.zebra=zebra;
-            deadline=SystemClock.elapsedRealtime()+3000L;
+            deadline=SystemClock.elapsedRealtime()+ScanReceiptPolicy.WAIT_MS;
+            armed=zebra;
         }
+        void arm(){deadline=SystemClock.elapsedRealtime()+ScanReceiptPolicy.WAIT_MS;armed=true;}
     }
     private ReceiptTicket receipt;
-    private long receiptQuarantineUntil;
+    private volatile long receiptQuarantineUntil;
     private long lastReceiptEventAt;
+    private synchronized void settleReceipt(long delay){receiptQuarantineUntil=Math.max(receiptQuarantineUntil,SystemClock.elapsedRealtime()+delay);}
+    private static boolean receiptNode(AccessibilityNodeInfo n){return n!=null&&n.isVisibleToUser()&&!n.isPassword()&&!n.isEditable();}
+    // Flutter sometimes exposes title, target and counters as separate accessibility nodes.
+    // Only combine a bounded ancestor of a candidate product heading, not the whole window.
+    private void receiptFragments(AccessibilityNodeInfo n,StringBuilder out,int depth,int[] visited){
+        if(n==null||!receiptNode(n)||depth>8||++visited[0]>80||out.length()>12000)return;
+        CharSequence desc=n.getContentDescription(),text=n.getText();
+        if(n.getChildCount()==0){
+            CharSequence value=desc!=null&&desc.length()>0?desc:text;
+            if(value!=null&&value.length()<=1024)out.append(value).append('\n');
+            return;
+        }
+        // Parent labels may already include the entire card. Do not concatenate
+        // duplicated semantic descriptions and children if a full card is present.
+        if(SeparationVisualReceipt.parse(desc)!=null){out.append(desc).append('\n');return;}
+        if(SeparationVisualReceipt.parse(text)!=null){out.append(text).append('\n');return;}
+        for(int i=0;i<n.getChildCount();i++)receiptFragments(n.getChild(i),out,depth+1,visited);
+    }
     private SeparationVisualReceipt uniqueReceipt(AccessibilityNodeInfo root){
         if(root==null)return null;
         List<AccessibilityNodeInfo> nodes=new ArrayList<>();visit(root,nodes,0);
         SeparationVisualReceipt found=null;
         for(AccessibilityNodeInfo n:nodes){
-            if(!n.isVisibleToUser()||n.isPassword()||n.isEditable())continue;
+            if(!receiptNode(n))continue;
             SeparationVisualReceipt r=SeparationVisualReceipt.parse(n.getContentDescription());
             if(r==null)r=SeparationVisualReceipt.parse(n.getText());
             if(r==null)continue;
-            if(found!=null&&(!found.sameCounters(r)||found.separated!=r.separated||found.fractionated!=r.fractionated))return null;
-            found=r;
+            if(found!=null&&!found.sameObservation(r))return null;
+            if(found==null||found.target<0&&r.target>=0)found=r;
+        }
+        if(found!=null)return found;
+        for(AccessibilityNodeInfo n:nodes){
+            if(!receiptNode(n)||(!SeparationVisualReceipt.productHeading(n.getText())&&!SeparationVisualReceipt.productHeading(n.getContentDescription())))continue;
+            AccessibilityNodeInfo parent=n;
+            for(int level=0;parent!=null&&level<5;level++,parent=parent.getParent()){
+                // Do not aggregate the app root or an entire screen traversing different cards.
+                if(parent.equals(root))break;
+                StringBuilder text=new StringBuilder();int[] visited={0};
+                receiptFragments(parent,text,0,visited);
+                if(visited[0]>80||text.length()>12000)break;
+                SeparationVisualReceipt r=SeparationVisualReceipt.parse(text);
+                if(r==null)continue;
+                if(found!=null&&!found.sameObservation(r))return null;
+                found=r;break;
+            }
         }
         return found;
     }
     private boolean visibleRejection(AccessibilityNodeInfo root){
         if(root==null)return false;
         List<AccessibilityNodeInfo> nodes=new ArrayList<>();visit(root,nodes,0);
-        for(AccessibilityNodeInfo n:nodes)if(n.isVisibleToUser()&&!n.isPassword()&&!n.isEditable()&&
-            (ScanReceiptPolicy.rejection(n.getText())||ScanReceiptPolicy.rejection(n.getContentDescription())))return true;
-        return false;
+        StringBuilder joined=new StringBuilder();
+        for(AccessibilityNodeInfo n:nodes)if(receiptNode(n)){
+            CharSequence text=n.getText(),desc=n.getContentDescription();
+            if(ScanReceiptPolicy.rejection(text)||ScanReceiptPolicy.rejection(desc))return true;
+            // Split Flutter dialog labels; only check the joined text when a dialog is visible.
+            CharSequence value=desc!=null&&desc.length()>0?desc:text;
+            if(value!=null&&value.length()<512&&joined.length()<4000)joined.append(value).append(' ');
+        }
+        return inspect(root).dialog&&ScanReceiptPolicy.rejection(joined);
     }
     private ReceiptTicket startReceipt(ProductivityLog.Event e,boolean zebra){
-        if(receipt!=null){observeReceipt(receipt);if(receipt!=null){finishReceipt(receipt,"unconfirmed");receiptQuarantineUntil=SystemClock.elapsedRealtime()+3000L;}}
+        if(receipt!=null){observeReceipt(receipt);if(receipt!=null)finishReceipt(receipt,"unconfirmed","sobreposicao");}
         AccessibilityNodeInfo root=mlogRoot();
         String order=root==null?"":productivityOrderOnScreen(root);
         SeparationVisualReceipt before=uniqueReceipt(root);
         ReceiptTicket t=new ReceiptTicket(e,order,before,zebra);
-        if(SystemClock.elapsedRealtime()<receiptQuarantineUntil||root==null||before==null||order.isEmpty()||!order.equals(e.order)||
-            inspect(root).dialog||inspect(root).login||visibleRejection(root)||!e.operator.equalsIgnoreCase(OrderNotesClient.mlogOperator(this))){
-            t.result="unconfirmed";
-            if(zebra){ProductivityLog.audit(this,e,t.result);ProductivityLog.tick(this);}
+        String reason=null;
+        if(root==null)reason="tela_indisponivel";
+        else if(!order.isEmpty()&&!e.order.isEmpty()&&!order.equals(e.order)){reason="nota_alterada_antes_envio";t.blockDispatch=!zebra;}
+        else if(e.operator.isEmpty()||!e.operator.equalsIgnoreCase(OrderNotesClient.mlogOperator(this))){reason="operador_nao_confirmado";t.blockDispatch=!zebra&&!e.operator.isEmpty();}
+        else if(SystemClock.elapsedRealtime()<receiptQuarantineUntil)reason="aguardando_estabilizacao";
+        else if(order.isEmpty()||e.order.isEmpty())reason="nota_nao_identificada";
+        else if(visibleRejection(root))reason="aviso_preexistente";
+        else if(inspect(root).login||inspect(root).dialog)reason="tela_bloqueada";
+        else if(!inspect(root).screen.equals(e.screen)){reason="tela_alterada";t.blockDispatch=!zebra;}
+        else if(before==null)reason="cartao_visual_indisponivel";
+        if(reason!=null){
+            t.reason=reason;t.result="unconfirmed";
+            android.util.Log.i("BridgeReceipt","Resultado unconfirmed · "+e.screen+" · motivo="+reason);
+            if(zebra){settleReceipt(ScanReceiptPolicy.UNTRACKED_SETTLE_MS);ProductivityLog.audit(this,e,t.result);ProductivityLog.tick(this);}
             return t;
         }
         receipt=t;main.postDelayed(()->pollReceipt(t),100L);return t;
     }
     ReceiptTicket beginReceiptOnWorker(ProductivityLog.Event e){
-        java.util.concurrent.FutureTask<ReceiptTicket> task=new java.util.concurrent.FutureTask<>(()->startReceipt(e,false));
-        main.post(task);try{return task.get(800L,java.util.concurrent.TimeUnit.MILLISECONDS);}
-        catch(Exception ex){task.cancel(false);return null;}
+        // ADB worker is serialized. Wait for the prior, uncertain UI reaction
+        // instead of automatically marking the next several bipes unconfirmed.
+        try{
+            long end=SystemClock.elapsedRealtime()+ScanReceiptPolicy.SETTLE_MS+200L;
+            while(SystemClock.elapsedRealtime()<receiptQuarantineUntil&&SystemClock.elapsedRealtime()<end)
+                Thread.sleep(Math.min(50L,Math.max(1L,receiptQuarantineUntil-SystemClock.elapsedRealtime())));
+        }catch(InterruptedException ex){Thread.currentThread().interrupt();return null;}
+        final java.util.concurrent.atomic.AtomicBoolean abandoned=new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.FutureTask<ReceiptTicket> task=new java.util.concurrent.FutureTask<>(()->{
+            if(abandoned.get())return null;
+            ReceiptTicket ticket=startReceipt(e,false);
+            if(abandoned.get()&&receipt==ticket){finishReceipt(ticket,"unconfirmed","snapshot_expirado");return null;}
+            return ticket;
+        });
+        main.post(task);try{return task.get(1000L,java.util.concurrent.TimeUnit.MILLISECONDS);}
+        catch(Exception ex){abandoned.set(true);task.cancel(false);android.util.Log.i("BridgeReceipt","Snapshot indisponível antes do envio");return null;}
     }
+    void markUncertainDispatch(){settleReceipt(ScanReceiptPolicy.UNTRACKED_SETTLE_MS);}
     private void pollReceipt(ReceiptTicket t){
         if(receipt!=t)return;observeReceipt(t);
         if(receipt==t)main.postDelayed(()->pollReceipt(t),100L);
     }
     private void observeReceipt(ReceiptTicket t){
         if(receipt!=t)return;
-        if(SystemClock.elapsedRealtime()>=t.deadline){finishReceipt(t,"unconfirmed");return;}
+        long now=SystemClock.elapsedRealtime();
+        if(now>=t.deadline){finishReceipt(t,"unconfirmed",t.armed?"sem_incremento_no_prazo":"envio_nao_iniciado");return;}
+        if(!t.armed)return;
         AccessibilityNodeInfo root=mlogRoot();if(root==null)return;
-        if(visibleRejection(root)){finishReceipt(t,"rejected");return;}
+        if(visibleRejection(root)){finishReceipt(t,"rejected","aviso_mlog");return;}
         ScreenInfo screen=inspect(root);
-        if(screen.login||screen.dialog||!screen.screen.equals(t.event.screen)||
-            !t.event.operator.equalsIgnoreCase(OrderNotesClient.mlogOperator(this))){
-            finishReceipt(t,"unconfirmed");return;
+        if(screen.login||!t.event.operator.equalsIgnoreCase(OrderNotesClient.mlogOperator(this))){
+            finishReceipt(t,"unconfirmed","sessao_alterada");return;
         }
+        // Transient processing dialogs or root changes can hide the counters.
+        if(screen.dialog||!screen.screen.equals(t.event.screen))return;
         String order=productivityOrderOnScreen(root);
-        if(!order.isEmpty()&&!order.equals(t.order)){finishReceipt(t,"unconfirmed");return;}
-        if(ScanReceiptPolicy.confirmed(t.order,order,t.before,uniqueReceipt(root)))finishReceipt(t,"valid");
+        if(!order.isEmpty()&&!order.equals(t.order)){finishReceipt(t,"unconfirmed","nota_alterada");return;}
+        if(order.isEmpty())return;
+        SeparationVisualReceipt after=uniqueReceipt(root);
+        if(ScanReceiptPolicy.confirmed(t.order,order,t.before,after)){finishReceipt(t,"valid","incremento_visual");return;}
+        if(ScanReceiptPolicy.completedTransition(t.order,order,t.before,after,t.explicitCompletion)){finishReceipt(t,"valid","conclusao_explicita");return;}
+        if(after!=null&&!after.product.equals(t.before.product)){
+            if(t.differentCardAt==0)t.differentCardAt=now;
+            else if(now-t.differentCardAt>=650L){finishReceipt(t,"unconfirmed","transicao_sem_comprovacao");return;}
+        }else t.differentCardAt=0;
     }
-    private void finishReceipt(ReceiptTicket t,String result){
+    private void finishReceipt(ReceiptTicket t,String result){finishReceipt(t,result,"sessao_encerrada");}
+    private void finishReceipt(ReceiptTicket t,String result,String reason){
         if(receipt!=t)return;
-        receipt=null;t.result=result;
-        if("unconfirmed".equals(result))receiptQuarantineUntil=SystemClock.elapsedRealtime()+1200L;
+        receipt=null;t.reason=reason;t.result=result;
+        if("unconfirmed".equals(result))settleReceipt(ScanReceiptPolicy.SETTLE_MS);
         if(t.zebra){ProductivityLog.audit(this,t.event,result);ProductivityLog.tick(this);}
-        android.util.Log.i("BridgeReceipt","Resultado "+result+" · "+t.event.screen);
+        android.util.Log.i("BridgeReceipt","Resultado "+result+" · "+t.event.screen+" · motivo="+reason);
     }
     void cancelReceiptOnWorker(ReceiptTicket t){
-        if(t!=null)main.post(()->{if(receipt==t)finishReceipt(t,"unconfirmed");});
+        if(t!=null)main.post(()->{if(receipt==t)finishReceipt(t,"unconfirmed","envio_sem_confirmacao");});
     }
     static String waitReceipt(ReceiptTicket t){
         if(t==null)return "unconfirmed";
@@ -1352,13 +1431,30 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
         if(event!=null){
             CharSequence eventPackage=event.getPackageName();
             boolean isMlog=eventPackage!=null && ScanCoordinator.TARGET.contentEquals(eventPackage);
-            if(isMlog&&receipt!=null){
-                for(CharSequence t:event.getText())if(ScanReceiptPolicy.rejection(t)){finishReceipt(receipt,"rejected");break;}
+            if(isMlog&&receipt!=null&&receipt.armed){
+                StringBuilder parts=new StringBuilder();
+                for(CharSequence t:event.getText()){
+                    if(t==null)continue;
+                    if(ScanReceiptPolicy.rejection(t)){finishReceipt(receipt,"rejected","evento_mlog");break;}
+                    if(ScanReceiptPolicy.completionSignal(t))receipt.explicitCompletion=true;
+                    if(event.getEventType()==AccessibilityEvent.TYPE_VIEW_CLICKED&&ScanReceiptPolicy.manualNavigation(t)){
+                        finishReceipt(receipt,"unconfirmed","navegacao_manual");break;
+                    }
+                    if(parts.length()<2048)parts.append(t).append(' ');
+                }
+                if(receipt!=null){
+                    CharSequence desc=event.getContentDescription();
+                    if(ScanReceiptPolicy.rejection(parts)||ScanReceiptPolicy.rejection(desc))finishReceipt(receipt,"rejected","evento_mlog");
+                    else if(event.getEventType()==AccessibilityEvent.TYPE_VIEW_CLICKED&&ScanReceiptPolicy.manualNavigation(desc))finishReceipt(receipt,"unconfirmed","navegacao_manual");
+                    else if(ScanReceiptPolicy.completionSignal(desc)||ScanReceiptPolicy.completionSignal(parts))receipt.explicitCompletion=true;
+                }
                 long now=SystemClock.elapsedRealtime();
                 if(receipt!=null&&now-lastReceiptEventAt>=60L){lastReceiptEventAt=now;observeReceipt(receipt);}
             }
-            if(event.getEventType()==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventPackage!=null)
+            if(event.getEventType()==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventPackage!=null){
+                if(isMlog&&!lastForegroundIsMlog)LocalAdbBridge.wakeIfUnavailable(this);
                 lastForegroundIsMlog=isMlog;
+            }
             if(isMlog && (event.getEventType()==AccessibilityEvent.TYPE_VIEW_CLICKED ||
                 event.getEventType()==AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
                 event.getEventType()==AccessibilityEvent.TYPE_VIEW_SCROLLED))
