@@ -50,7 +50,6 @@ final class LocalAdbScanClient {
         }
         if(!ready()){
             ScanCoordinator.status(context,"Serviço local e ADB indisponíveis. Leitura não enviada.");
-            LocalAdbBridge.tick(context);
             if(product)ProductivityLog.audit(context,event,"unconfirmed");return false;
         }
         context.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE)
@@ -64,7 +63,7 @@ final class LocalAdbScanClient {
             worker.execute(()->{
                 MlogFocusAccessibilityService service=null;
                 MlogFocusAccessibilityService.ReceiptTicket ticket=null;
-                String result="unconfirmed";boolean dispatched=false;
+                String result="unconfirmed";
                 try {
                     if(!context.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE)
                         .getBoolean(AdbScanMode.PREF,false))return;
@@ -75,11 +74,7 @@ final class LocalAdbScanClient {
                     if(product){
                         service=MlogFocusAccessibilityService.current();
                         if(service!=null)ticket=service.beginReceiptOnWorker(event);
-                        if(ticket!=null&&ticket.blockDispatch){ScanCoordinator.status(context,"Leitura antiga não enviada: nota ou operador mudou. Bipe novamente.");return;}
-                        if(Thread.currentThread().isInterrupted())return;
-                        if(ticket!=null&&ticket.result==null)ticket.arm();
                     }
-                    dispatched=true;
                     if(!LocalAdbBridge.scan(code)){
                         ScanCoordinator.status(context,"Leitura sem confirmação. Confira o MLOG.");
                     }else if(product){
@@ -90,7 +85,7 @@ final class LocalAdbScanClient {
                     ScanCoordinator.status(context,"Falha na injeção local. Confira o MLOG.");
                 } finally {
                     if(product){
-                        if(service!=null){service.cancelReceiptOnWorker(ticket);if(dispatched&&"unconfirmed".equals(result))service.markUncertainDispatch();}
+                        if(service!=null)service.cancelReceiptOnWorker(ticket);
                         ProductivityLog.audit(context,event,result);
                         ProductivityLog.tick(context);
                     }

@@ -17,8 +17,8 @@ final class BarcodeErrorDialogPolicy {
     static boolean isKnownNormalized(String s){
         boolean item=s.contains("codigo") || s.contains("cod. barras") ||
                 s.contains("produto") || s.contains("barcode");
-        boolean error=s.contains("nao encontrado") || s.contains("nao foi encontrado") || s.contains("nao localizada") || s.contains("nao foi localizada") || s.contains("nao localizado") || s.contains("nao foi localizado") ||
-                s.contains("nao identificado") || s.contains("nao foi identificado") || s.contains("codigo invalido") ||
+        boolean error=s.contains("nao encontrado") || s.contains("nao localizado") ||
+                s.contains("nao identificado") || s.contains("codigo invalido") ||
                 s.contains("codigo incorreto") || s.contains("produto invalido");
         return item && error;
     }
