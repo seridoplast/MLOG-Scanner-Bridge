@@ -40,30 +40,28 @@ final class LocalAdbScanClient {
         if(!AdbScanMode.supported(code)){
             Log.w("MLOGBridge","ADB_PAYLOAD_UNSUPPORTED_OR_EMPTY");
             ScanCoordinator.status(context,"Leitura nao enviada: caracteres incompatíveis ou codigo vazio.");
-            if(product)ProductivityLog.audit(context,event,"unconfirmed");return false;
+            if(product)ProductivityLog.audit(context,event,"failed");return false;
         }
         if(raw!=null && raw.length()!=code.length())
             Log.i("MLOGBridge","ADB_TRANSPORT_SUFFIX_REMOVED_COUNT_"+(raw.length()-code.length()));
         if(cameraBusy.get()){
             ScanCoordinator.status(context,"Recuperacao de Volume em andamento. Bipe novamente depois.");
-            if(product)ProductivityLog.audit(context,event,"unconfirmed");return false;
+            if(product)ProductivityLog.audit(context,event,"failed");return false;
         }
         if(!ready()){
             ScanCoordinator.status(context,"Serviço local e ADB indisponíveis. Leitura não enviada.");
-            if(product)ProductivityLog.audit(context,event,"unconfirmed");return false;
+            if(product)ProductivityLog.audit(context,event,"failed");return false;
         }
         context.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE)
             .edit().putLong("bridge_last_adb_scan_wall",System.currentTimeMillis()).apply();
         if(pending.incrementAndGet()>AdbScanMode.MAX_PENDING){
             pending.decrementAndGet();
             ScanCoordinator.status(context,"Fila cheia. Leitura nao enviada; confira o MLOG.");
-            if(product)ProductivityLog.audit(context,event,"unconfirmed");return false;
+            if(product)ProductivityLog.audit(context,event,"failed");return false;
         }
         try {
             worker.execute(()->{
-                MlogFocusAccessibilityService service=null;
-                MlogFocusAccessibilityService.ReceiptTicket ticket=null;
-                String result="unconfirmed";
+                boolean delivered=false;
                 try {
                     if(!context.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE)
                         .getBoolean(AdbScanMode.PREF,false))return;
@@ -71,31 +69,23 @@ final class LocalAdbScanClient {
                         ScanCoordinator.status(context,"Serviço local indisponível; leitura não enviada.");
                         return;
                     }
-                    if(product){
-                        service=MlogFocusAccessibilityService.current();
-                        if(service!=null)ticket=service.beginReceiptOnWorker(event);
-                    }
-                    if(!LocalAdbBridge.scan(code)){
-                        ScanCoordinator.status(context,"Leitura sem confirmação. Confira o MLOG.");
-                    }else if(product){
-                        result=MlogFocusAccessibilityService.waitReceipt(ticket);
-                    }else ProductivityLog.record(context,event);
+                    // Same acknowledgement as 4.0.4. Never retry an uncertain dispatch.
+                    delivered=LocalAdbBridge.scan(code);
+                    if(delivered)ProductivityLog.record(context,event);
+                    else ScanCoordinator.status(context,"Leitura sem confirmação. Confira o MLOG.");
                 } catch(Exception ex) {
                     Log.w("MLOGBridge","ADB_REMOTE_COMMAND_FAILED",ex);
                     ScanCoordinator.status(context,"Falha na injeção local. Confira o MLOG.");
                 } finally {
-                    if(product){
-                        if(service!=null)service.cancelReceiptOnWorker(ticket);
-                        ProductivityLog.audit(context,event,result);
-                        ProductivityLog.tick(context);
-                    }
+                    if(product&&!delivered)ProductivityLog.audit(context,event,"failed");
+                    if(product)ProductivityLog.tick(context);
                     pending.decrementAndGet();
                 }
             });
             return true;
         } catch(RuntimeException ex) {
             pending.decrementAndGet();
-            if(product)ProductivityLog.audit(context,event,"unconfirmed");
+            if(product)ProductivityLog.audit(context,event,"failed");
             Log.w("MLOGBridge","ADB_QUEUE_FAILED",ex);
             return false;
         }

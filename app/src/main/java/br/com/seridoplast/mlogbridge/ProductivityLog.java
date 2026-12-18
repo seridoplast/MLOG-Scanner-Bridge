@@ -37,7 +37,7 @@ final class ProductivityLog extends SQLiteOpenHelper {
                 ContentValues v=new ContentValues();v.put("id",e.id);v.put("at",e.at);v.put("operator",e.operator);
                 v.put("code",e.code);v.put("order_no",e.order);v.put("result",result);
                 long newRow=d.insertWithOnConflict("scan_audit",null,v,SQLiteDatabase.CONFLICT_IGNORE);
-                if(newRow!=-1 && "valid".equals(result))d.insertOrThrow("events",null,values(e));
+                if(newRow!=-1 && "registered".equals(result))d.insertOrThrow("events",null,values(e));
                 if(newRow!=-1)Log.i("BridgeProductivity","Bipe auditado: "+result+" · "+e.screen);
                 d.delete("scan_audit","at<?",new String[]{Long.toString(System.currentTimeMillis()-7L*86400000)});
                 d.setTransactionSuccessful();
@@ -55,15 +55,17 @@ final class ProductivityLog extends SQLiteOpenHelper {
         if(operator==null)return "Entre no MLOG para visualizar suas estatísticas de hoje.";
         String[] args={Long.toString(cal.getTimeInMillis()),operator};
         try{
-            SQLiteDatabase d=db(c).getReadableDatabase();int total=0,valid=0,rejected=0,unknown=0,unique=0;
+            SQLiteDatabase d=db(c).getReadableDatabase();int total=0,registered=0,failed=0,valid=0,rejected=0,unknown=0,unique=0;
             try(Cursor r=d.rawQuery("SELECT result,COUNT(*) FROM scan_audit WHERE at>=? AND operator=? COLLATE NOCASE GROUP BY result",args)){
-                while(r.moveToNext()){int n=r.getInt(1);total+=n;switch(r.getString(0)){case "valid":valid+=n;break;case "rejected":rejected+=n;break;default:unknown+=n;}}
+                while(r.moveToNext()){int n=r.getInt(1);total+=n;switch(r.getString(0)){case "registered":registered+=n;break;case "failed":failed+=n;break;case "valid":valid+=n;break;case "rejected":rejected+=n;break;default:unknown+=n;}}
             }
-            try(Cursor r=d.rawQuery("SELECT COUNT(*) FROM (SELECT order_no,code FROM scan_audit WHERE at>=? AND operator=? COLLATE NOCASE AND result='valid' GROUP BY order_no,code)",args)){if(r.moveToFirst())unique=r.getInt(0);}
-            StringBuilder b=new StringBuilder("Operador: "+operator+"\n\nItens confirmados (código/pedido): "+unique+"\nBipes de produto: "+total+"\nVálidos: "+valid+"\nRejeitados: "+rejected+"\nSem confirmação: "+unknown+"\n\nBipes de hoje · página "+(page+1));
+            try(Cursor r=d.rawQuery("SELECT COUNT(*) FROM (SELECT order_no,code FROM scan_audit WHERE at>=? AND operator=? COLLATE NOCASE AND result IN ('valid','registered') GROUP BY order_no,code)",args)){if(r.moveToFirst())unique=r.getInt(0);}
+            StringBuilder b=new StringBuilder("Operador: "+operator+"\n\nItens por código e pedido: "+unique+"\nBipes de produto: "+total+"\nRegistrados para a Central: "+(registered+valid)+"\nFalha ou envio incerto: "+failed);
+            if(valid+rejected+unknown>0)b.append("\n\nVersões anteriores de hoje\nConfirmados: ").append(valid).append("\nRejeitados: ").append(rejected).append("\nSem confirmação: ").append(unknown);
+            b.append("\n\nBipes de hoje · página ").append(page+1);
             try(Cursor r=d.rawQuery("SELECT code,order_no,result,at FROM scan_audit WHERE at>=? AND operator=? COLLATE NOCASE ORDER BY at DESC LIMIT 100 OFFSET "+(Math.max(0,page)*100),args)){
                 java.text.SimpleDateFormat time=new java.text.SimpleDateFormat("HH:mm:ss",java.util.Locale.ROOT);time.setTimeZone(java.util.TimeZone.getTimeZone("America/Sao_Paulo"));
-                while(r.moveToNext())b.append("\n").append(time.format(new java.util.Date(r.getLong(3)))).append(" · ").append(r.getString(0)).append(" · ").append("valid".equals(r.getString(2))?"Válido":"rejected".equals(r.getString(2))?"Rejeitado":"Sem confirmação").append(" · Pedido ").append(r.getString(1));
+                while(r.moveToNext())b.append("\n").append(time.format(new java.util.Date(r.getLong(3)))).append(" · ").append(r.getString(0)).append(" · ").append("registered".equals(r.getString(2))?"Registrado":"failed".equals(r.getString(2))?"Falha ou envio incerto":"valid".equals(r.getString(2))?"Confirmado":"rejected".equals(r.getString(2))?"Rejeitado":"Sem confirmação").append(" · Pedido ").append(r.getString(1));
             }
             return b.toString();
         }catch(Exception ex){return "Não foi possível consultar a atividade local.";}
@@ -82,7 +84,10 @@ final class ProductivityLog extends SQLiteOpenHelper {
         return new Event(c,kind,code,order,screen);
     }
     static void record(Context c,Event e){
-        if(e==null || "product".equals(e.kind))return;
+        if(e==null)return;
+        // Local dispatch succeeded or DataWedge supplied a physical Zebra event.
+        // Persist history and outbox together without waiting for any UI change.
+        if("product".equals(e.kind)){audit(c,e,"registered");return;}
         try{ContentValues v=new ContentValues();v.put("id",e.id);v.put("at",e.at);v.put("kind",e.kind);v.put("operator",e.operator);v.put("code",e.code);v.put("order_no",e.order);v.put("screen",e.screen);
             db(c).getWritableDatabase().insertOrThrow("events",null,v);
         }catch(Exception ex){Log.e("BridgeProductivity","Falha ao gravar evento de produtividade",ex);}

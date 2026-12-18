@@ -777,7 +777,7 @@ public final class MainActivity extends Activity {
         button(c,"Atualizar estatísticas",false,()->output.setText(ProductivityLog.stats(this,pageNumber[0])));
         button(c,"Próximos 100 bipes",false,()->{pageNumber[0]++;output.setText(ProductivityLog.stats(this,pageNumber[0]));});
         button(c,"100 bipes anteriores",false,()->{pageNumber[0]=Math.max(0,pageNumber[0]-1);output.setText(ProductivityLog.stats(this,pageNumber[0]));});
-        subtitle(c,"Válido: incremento observado no MLOG. Sem confirmação e rejeitados não são enviados ao ranking. Itens locais por código/pedido podem diferir de sessões de nota da Central.");
+        subtitle(c,"O Bridge registra o envio do código ou a leitura Zebra sem verificar a aceitação pelo MLOG. A Central conta cada código uma vez por nota. O total local por pedido pode ser diferente.");
     }
     private void diagnostic(){
         title("Diagnóstico","Tela por até 10 minutos e monitoramento contínuo de logs.");
