@@ -176,6 +176,7 @@ public final class MainActivity extends Activity {
         prefs=getSharedPreferences(ScanCoordinator.PREFS,MODE_PRIVATE);
         BridgePreferences.enableOnUpgrade(prefs);
         BridgePreferences.adbOnly(prefs);
+        prefs.edit().putBoolean(AccessibilityDirectMode.PREF,false).apply();
         themeChoice=prefs.getString("theme_choice","auto");
         // Corrige preferencia que podia ter sido alterada por Enter do scanner
         // em versoes antigas. A partir de agora, apenas toque real alterna tema.
@@ -645,7 +646,7 @@ public final class MainActivity extends Activity {
             statusOk?success:amber,16);
     }
     private void settings(){
-        title("Ajustes","Personalize e mantenha o coletor pronto.");
+        title("Ajustes","");
         LinearLayout mode=card();
         LinearLayout lineHead=row();
         
@@ -661,24 +662,6 @@ public final class MainActivity extends Activity {
         button(mode,"Acessibilidade",false,this::openAccessibilitySettings);
         space(mode,7);
         if(!AccessibilityDirectMode.enabled(this))check(mode,"Recuperação por Volume","camera_auto_recovery_v348",true);
-        if(!ZebraPassiveMode.enabled(this)){
-            space(mode,8);
-            subtitle(mode,"Método de bipagem: agente local é o padrão. O modo experimental usa o campo ativo do MLOG sem ADB (Android 13+).");
-            button(mode,AccessibilityDirectMode.enabled(this)?"Voltar ao agente local":"Testar acessibilidade direta",false,()->{
-                if(AccessibilityDirectMode.enabled(this)){changeDirectMode(false);return;}
-                if(Build.VERSION.SDK_INT<33){toast("O teste exige Android 13 ou superior.");return;}
-                new AlertDialog.Builder(this).setTitle("Ativar modo experimental?")
-                    .setMessage("Não exige depuração Wi-Fi. Abra o campo de leitura do MLOG antes de bipar. O pareamento do agente local será preservado. Se não funcionar, volte ao agente local neste menu. Não haverá reenvio automático.")
-                    .setPositiveButton("Ativar teste",(d,w)->changeDirectMode(true))
-                    .setNegativeButton("Cancelar",null).show();
-            });
-            if(AccessibilityDirectMode.enabled(this)){
-                button(mode,prefs.getBoolean(AccessibilityDirectMode.EDITOR_ACTION,false)?"Confirmação: ação do teclado":"Confirmação: Enter",false,()->{
-                    prefs.edit().putBoolean(AccessibilityDirectMode.EDITOR_ACTION,!prefs.getBoolean(AccessibilityDirectMode.EDITOR_ACTION,false)).apply();displayPage();
-                });
-                subtitle(mode,"Se o Enter não finalizar a leitura, teste a ação do teclado. Confira o MLOG antes de repetir. A recuperação por Volume e a instalação via ADB ficam pausadas neste modo.");
-            }
-        }
         button(mode,"Reconfigurar leitor",false,()->toast(NativeScannerController.configure(this)?
             "Leitor reconfigurado.":"Falha ao configurar o leitor."));
 
@@ -686,7 +669,14 @@ public final class MainActivity extends Activity {
         sectionHeader(adb,R.drawable.ui_terminal,"Conexão ADB");
         adbStatus=label(LocalAdbBridge.status(),13,muted,false);space(adb,10);adb.addView(adbStatus);
         
-        button(adb,"Parear ADB",true,()->LocalAdbPairReceiver.showPairing(this));
+        button(adb,LocalAdbBridge.tcpMode(this)?"Transporte: TCP/IP (5555)":"Transporte: Wi-Fi",true,()->{
+            if(LocalAdbBridge.tcpMode(this)){LocalAdbBridge.selectTcpMode(this,false);displayPage();return;}
+            new AlertDialog.Builder(this).setTitle("Ativar TCP/IP?")
+                .setMessage("Configure pelo USB: adb tcpip 5555. Use apenas em rede protegida: a porta pode ficar exposta. Autorize a chave do Bridge se solicitado.")
+                .setPositiveButton("Ativar",(d,w)->{LocalAdbBridge.selectTcpMode(this,true);displayPage();})
+                .setNegativeButton("Cancelar",null).show();
+        });
+        button(adb,"Parear Wi-Fi",false,()->LocalAdbPairReceiver.showPairing(this));
         button(adb,"Procurar / reconectar",false,()->{LocalAdbBridge.retry(this);toast("Verificando serviço local e ADB sob demanda...");});
         LinearLayout advancedAdb=column();advancedAdb.setVisibility(View.GONE);
         button(adb,"Opções avançadas",false,()->advancedAdb.setVisibility(advancedAdb.getVisibility()==View.GONE?View.VISIBLE:View.GONE));
@@ -700,7 +690,6 @@ public final class MainActivity extends Activity {
         LinearLayout recovery=card();
         sectionHeader(recovery,R.drawable.ui_wifi,"Recuperação automática");
         recoveryStatus=label(AdbWifiRecovery.status(this),13,muted,false);space(recovery,10);recovery.addView(recoveryStatus);
-        subtitle(recovery,"Autorize a rede corporativa uma vez.");
         button(recovery,"Autorizar Wi-Fi atual",true,this::authorizeRecoveryNetwork);
         LinearLayout advancedRecovery=column();advancedRecovery.setVisibility(View.GONE);
         button(recovery,"Opções avançadas",false,()->advancedRecovery.setVisibility(advancedRecovery.getVisibility()==View.GONE?View.VISIBLE:View.GONE));
@@ -716,7 +705,6 @@ public final class MainActivity extends Activity {
         TextView obsTitle=label("Central de operações",17,ink,true);
         LinearLayout.LayoutParams obsTitleLp=new LinearLayout.LayoutParams(-1,-2);obsTitleLp.leftMargin=0;
         obsHead.addView(obsTitle,obsTitleLp);observations.addView(obsHead);
-        subtitle(observations,"Conexão automática com o painel do PC na mesma rede privada. As leituras de produtividade são guardadas mesmo sem conexão.");
         String userNow=OrderNotesClient.mlogOperator(this);
         String userLast=OrderNotesClient.lastMlogOperator(this);
         subtitle(observations,!userNow.isEmpty()?"Operador MLOG: "+userNow:
@@ -820,13 +808,12 @@ public final class MainActivity extends Activity {
         button(c,"Atualizar estatísticas",false,()->output.setText(ProductivityLog.stats(this,pageNumber[0])));
         button(c,"Próximos 100 bipes",false,()->{pageNumber[0]++;output.setText(ProductivityLog.stats(this,pageNumber[0]));});
         button(c,"100 bipes anteriores",false,()->{pageNumber[0]=Math.max(0,pageNumber[0]-1);output.setText(ProductivityLog.stats(this,pageNumber[0]));});
-        subtitle(c,"O Bridge registra o envio do código ou a leitura Zebra sem verificar a aceitação pelo MLOG. A Central conta cada código uma vez por nota. O total local por pedido pode ser diferente.");
     }
     private void diagnostic(){
         title("Diagnóstico","Tela por até 10 minutos e monitoramento contínuo de logs.");
         LinearLayout capture=card();capture.addView(label("Gravação de tela e logs",17,ink,true));
         diagProgress=label(DiagnosticRecordingService.progress(this),14,muted,false);capture.addView(diagProgress);
-        subtitle(capture,"Entre no MLOG antes de iniciar. Autorize o vídeo sem áudio. Após 10 minutos, a tela deixa de ser gravada e os logs continuam até você encerrar o diagnóstico. Não digite senhas durante a captura.");
+        subtitle(capture,"Vídeo: 10 min. Logs até encerrar. Não digite senhas.");
         button(capture,"Iniciar diagnóstico",true,()->{
             if(DiagnosticRecordingService.busy()){toast("Diagnóstico em andamento.");return;}
             android.media.projection.MediaProjectionManager manager=getSystemService(android.media.projection.MediaProjectionManager.class);
@@ -839,14 +826,12 @@ public final class MainActivity extends Activity {
         button(capture,"Abrir MLOG",false,this::openMlog);
         LinearLayout auto=card();auto.addView(label("Diagnóstico automático",17,ink,true));
         diagAutoStatus=label(DiagnosticMonitor.status(this),14,muted,false);auto.addView(diagAutoStatus);
-        subtitle(auto,"Detecta quedas do Wi-Fi, ADB, depuração e Central. Salva logs na primeira queda, recuperação e próxima queda. Não grava tela sem autorização.");
         android.widget.Switch autoSwitch=new android.widget.Switch(this);
         autoSwitch.setText("Monitorar desconexões");autoSwitch.setTextColor(ink);
         autoSwitch.setChecked(DiagnosticMonitor.enabled(this));
         autoSwitch.setOnCheckedChangeListener((v,on)->DiagnosticMonitor.setEnabled(this,on));auto.addView(autoSwitch);
         button(auto,"Encerrar monitoramento automático",false,()->{if(autoSwitch.isChecked())autoSwitch.setChecked(false);else DiagnosticMonitor.setEnabled(this,false);toast("Monitoramento automático desativado.");});
         LinearLayout file=card();file.addView(label("Último ZIP",17,ink,true));
-        subtitle(file,"A cópia mais recente fica no coletor e é substituída pelo próximo diagnóstico. O envio será tentado ao encontrar a Central com HTTPS confiável.");
         diagZipStatus=label(DiagnosticArchive.status(this),14,muted,false);file.addView(diagZipStatus);
         button(file,"Compartilhar / salvar ZIP",false,()->{
             File f=DiagnosticArchive.latest(this);if(!f.isFile()){toast("Ainda não existe diagnóstico salvo.");return;}
@@ -885,7 +870,6 @@ public final class MainActivity extends Activity {
     private void about(){
         title("Versão "+installedVersionName(),"Atualizações e permissões do Bridge.");
         LinearLayout updates=card();updates.addView(label("Atualizações",17,ink,true));
-        subtitle(updates,"Distribuição pela Central de Operações. Busca no GitHub somente ao tocar abaixo.");
         githubUpdateStatus=label(prefs.getString(BridgeUpdater.LAST_STATUS,"Aguardando verificação."),13,muted,false);
         space(updates,9);updates.addView(githubUpdateStatus);
         button(updates,"Verificar atualizações",true,()->{DebugUpdateAccess.lock();checkGitHubUpdate(false);});

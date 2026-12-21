@@ -31,6 +31,7 @@ import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 /** Opt-in, local-device only ADB. Never accepts shell commands or APK URLs from LAN. */
 final class LocalAdbBridge {
     static final String PREF="local_adb_enabled_v3619";
+    private static final String TCP_MODE="local_adb_tcp_mode_v412";
     private static final String PORT="local_adb_port_v3619";
     private static final String HOST="local_adb_host_v3620";
     private static final String TAG="BridgeLocalADB";
@@ -137,6 +138,12 @@ final class LocalAdbBridge {
         if(ready())return;
         long now=SystemClock.elapsedRealtime();
         if(available && now-lastNetworkWake>=10_000L){lastNetworkWake=now;wakeIfUnavailable(c);}else tick(c);
+    }
+    static boolean tcpMode(Context c){return prefs(c).getBoolean(TCP_MODE,false);}
+    static void selectTcpMode(Context c,boolean on){
+        SharedPreferences.Editor e=prefs(c).edit().putBoolean(TCP_MODE,on);
+        if(on)e.putBoolean(PREF,true);
+        e.apply();HEALTH.wake();retry(c);
     }
     static boolean checking(){return checking.get() || pairing!=null;}
     // Only fixed permission grants, after consent and verified UID 2000. No LAN command path.
@@ -291,6 +298,17 @@ final class LocalAdbBridge {
         if(connected){HEALTH.lost(SystemClock.elapsedRealtime());connected=false;}
         validateRequested=false;
         if(m!=null){try{m.disconnect();}catch(Exception ignored){}}
+        if(tcpMode(c)){
+            m=get(c);status="ADB TCP/IP: conectando";
+            try{
+                if(tryEndpoint(m,"127.0.0.1",5555) && verifiedShell(m)){
+                    markConnected(c,m);
+                    DiagnosticMonitor.critical(c,"ADB TCP/IP local autenticado");return;
+                }
+            }catch(Exception ex){android.util.Log.w(TAG,"TCP local indisponível: "+ex.getClass().getSimpleName());}
+            try{m.disconnect();}catch(Exception ignored){}
+            DiagnosticMonitor.critical(c,"TCP/IP indisponível; recuperação Wi-Fi");
+        }
         if(!AdbWifiRecovery.wifiDebugOn(c)){
             AdbWifiRecovery.transportUnavailable();
             boolean requested=AdbWifiRecovery.recoverIfNeeded(c);
