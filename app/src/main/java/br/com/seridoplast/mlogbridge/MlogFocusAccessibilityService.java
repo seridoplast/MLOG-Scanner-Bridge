@@ -772,20 +772,41 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
         ProductivityLog.Event event=null;
         try{
             ScreenInfo screen=inspect(root);
-            String kind=ProductivityPolicy.kind(screen.screen,screen.login||screen.dialog,code);
+            String readScreen=screen.hasScanTestTitle && screen.hasScanTestContent?"teste_bipe":screen.screen;
+            // Keep the ranking rule unchanged: a test/consultation/activity
+            // scan does not become a product or a note.
+            String kind=ProductivityPolicy.kind(readScreen,screen.login||screen.dialog,code);
             if(!screen.login && MlogLoginIdentityPolicy.authenticatedScreen(screen.screen))
                 updateFooterMlogOperator(root);
             event=ProductivityLog.capture(this,kind,code,
-                "product".equals(kind)?productivityOrderOnScreen(root):"",screen.screen);
-            if(!AdbScanMode.supported(code) || kind.isEmpty() || isBlockingOverlay(root)){
-                directRejected(event,"Tela ou código não reconhecido. Abra o campo de leitura.");return;
+                "product".equals(kind)?productivityOrderOnScreen(root):"",readScreen);
+            trace("DIRECT_SCAN_RX_SCREEN_"+readScreen);
+            if(!AdbScanMode.supported(code)){
+                directRejected(event,"Código incompatível ou vazio.");return;
+            }
+            if(!AccessibilityDirectPolicy.screenAllowed(readScreen,screen.login||screen.dialog)){
+                directRejected(event,"Tela não habilitada para leitura: "+readScreen+".");return;
+            }
+            if(isBlockingOverlay(root)){
+                directRejected(event,"Leitura bloqueada: feche o diálogo atual do MLOG.");return;
             }
             InputMethod method=getInputMethod();
             EditorInfo editor=method==null?null:method.getCurrentInputEditorInfo();
             InputMethod.AccessibilityInputConnection connection=method==null?null:method.getCurrentInputConnection();
-            if(editor==null || connection==null || !ScanCoordinator.TARGET.equals(editor.packageName)
-                || !AccessibilityDirectPolicy.editorTypeAllowed(editor.inputType)){
-                directRejected(event,"Campo de leitura do MLOG não está ativo.");return;
+            if(editor==null || connection==null){
+                trace("DIRECT_EDITOR_ABSENT_INFO_"+(editor!=null)+"_CONNECTION_"+(connection!=null));
+                directRejected(event,"MLOG não expôs conexão de entrada. Abra o campo de leitura.");return;
+            }
+            if(!ScanCoordinator.TARGET.equals(editor.packageName)){
+                directRejected(event,"Editor ativo não pertence ao MLOG.");return;
+            }
+            // Never include the field text, barcode or credentials in diagnostics.
+            trace("DIRECT_EDITOR_AVAILABLE_TYPE_"+editor.inputType+"_ACTION_"+(editor.imeOptions & 0xff));
+            String editorHint=norm(editor.hintText)+" "+norm(editor.fieldName);
+            if(!AccessibilityDirectPolicy.editorTypeAllowed(editor.inputType) ||
+                blockedLabel(editorHint) || MlogLoginIdentityPolicy.userHint(editorHint) ||
+                MlogLoginIdentityPolicy.passwordHint(editorHint)){
+                directRejected(event,"Tipo de campo incompatível ou protegido (tipo "+editor.inputType+").");return;
             }
             // When available, the focused node gives an additional sensitive-field
             // and busy-field guard. Flutter may expose the IME but not a node.
@@ -793,10 +814,14 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
             if(focused!=null){
                 try{
                     CharSequence existing=focused.getText();
-                    if(focused.isPassword() || blockedLabel(tag(focused)) ||
-                        (focused.isEditable() && !focused.isShowingHintText() &&
-                         existing!=null && existing.length()!=0)){
-                        directRejected(event,"Campo protegido ou preenchido. Confira o MLOG.");return;
+                    String focusedLabel=tag(focused);
+                    if(focused.isPassword() || blockedLabel(focusedLabel) ||
+                        MlogLoginIdentityPolicy.userHint(focusedLabel) ||
+                        MlogLoginIdentityPolicy.passwordHint(focusedLabel)){
+                        directRejected(event,"Campo protegido. Selecione o campo de código de barras.");return;
+                    }
+                    if(focused.isEditable() && !focused.isShowingHintText() && existing!=null && existing.length()!=0){
+                        directRejected(event,"Campo já preenchido. Confira o MLOG antes de repetir.");return;
                     }
                 }finally{focused.recycle();}
             }
@@ -2927,6 +2952,7 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
         boolean login,hasActivitiesTitle,hasConferenceTitle,hasConsultation,dialog,noActivities,hasStart,hasQuantity,hasSeparationControls,hasOrderTitle;
         boolean hasConferencePageTitle,hasConferenceInitialPrompt,hasConferenceProductAction,hasEntryConferenceTitle;
         boolean hasSeparationHeader,hasVolumeHeaderLabel,hasVolumeHeaderButton;
+        boolean hasScanTestTitle,hasScanTestContent;
         AccessibilityNodeInfo keyboard,searchField;
         final List<AccessibilityNodeInfo> editors=new ArrayList<>();
         final List<AccessibilityNodeInfo> clicks=new ArrayList<>();
@@ -2963,6 +2989,10 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
                     rect.left,rect.top,rect.right,rect.bottom))
                     v.hasVolumeHeaderButton=true;
             }
+            // Require two independent markers so the home-menu entry "Teste bipe"
+            // does not itself authorize sending text.
+            if(has(t,"teste de bipe","teste bipe","teste de leitura"))v.hasScanTestTitle=true;
+            if(has(t,"bipe algum codigo para ver a leitura","codigo bipado","qtde caracteres"))v.hasScanTestContent=true;
             if(has(t,"bipar atividades de separacao","bipar atividade de separacao","bipar atividades"))v.hasActivitiesTitle=true;
             if(has(t,"nenhuma atividade registrada"))v.noActivities=true;
             if(has(t,"iniciar"))v.hasStart=true;

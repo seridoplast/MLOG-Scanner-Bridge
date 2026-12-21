@@ -7,6 +7,20 @@ final class AccessibilityDirectPolicy {
     static boolean active(int sdk, boolean selected, boolean zebra, boolean broadcast){
         return sdk>=33 && selected && !zebra && broadcast;
     }
+    // Read authorization and productivity classification are independent.
+    // Test, consultation and activity-selection scans are useful even when
+    // they must NOT generate note/item events in the ranking.
+    static boolean screenAllowed(String screen,boolean blocked){
+        if(blocked || screen==null)return false;
+        switch(screen){
+            case "teste_bipe": case "consulta": case "atividades":
+            case "notas": case "pedidos": case "separacao":
+            case "conferencia_venda": case "conferencia_produto":
+            case "conferencia_inicio": case "conferencia_entrada_produto":
+                return true;
+            default:return false;
+        }
+    }
     // Android InputType masks/classes. Refuse password and non-text/number fields.
     static boolean editorTypeAllowed(int type){
         int cls=type & 0xf, variation=type & 0xff0;

@@ -13,6 +13,20 @@ public final class AccessibilityDirectPolicyTest {
         check(!AccessibilityDirectPolicy.active(35,true,true,true));
         check(!AccessibilityDirectPolicy.active(35,true,false,false));
         check(AccessibilityDirectPolicy.active(33,true,false,true));
+        // Regression: CMX TC60 diagnostic on MLOG 9.3.5. These screens
+        // must allow scanning, without contributing items to the ranking.
+        for(String page:new String[]{"teste_bipe","consulta","atividades"}){
+            check(AccessibilityDirectPolicy.screenAllowed(page,false));
+            check(ProductivityPolicy.kind(page,false,"7891234567895").isEmpty());
+            check(!AccessibilityDirectPolicy.screenAllowed(page,true));
+        }
+        for(String page:new String[]{"notas","pedidos","separacao","conferencia_venda",
+                "conferencia_produto","conferencia_inicio","conferencia_entrada_produto"})
+            check(AccessibilityDirectPolicy.screenAllowed(page,false));
+        for(String page:new String[]{"desconhecida","login","configuracoes","","menu"})
+            check(!AccessibilityDirectPolicy.screenAllowed(page,false));
+        check(!AccessibilityDirectPolicy.screenAllowed(null,false));
+
         check(AccessibilityDirectPolicy.editorTypeAllowed(1));
         check(AccessibilityDirectPolicy.editorTypeAllowed(2));
         for(int type:new int[]{0,3,4,0x81,0x91,0xe1,0x12})
