@@ -259,7 +259,7 @@ final class OrderNotesClient {
                 body.put("androidVersion",Build.VERSION.RELEASE);
                 body.put("model",Build.MODEL==null?"Coletor":Build.MODEL);
                 
-                body.put("adbLocal",!ZebraPassiveMode.enabled(app)&&LocalAdbBridge.ready());
+                body.put("adbLocal",!ZebraPassiveMode.enabled(app)&&!AccessibilityDirectMode.enabled(app)&&LocalAdbBridge.ready());
                 body.put("messagesPaused",true);
                 body.put("updateStatus",app.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE).getString(BridgeUpdater.LAST_STATUS,""));
                 body.put("accessibility",MlogFocusAccessibilityService.current()!=null);

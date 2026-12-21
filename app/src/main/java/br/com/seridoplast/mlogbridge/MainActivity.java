@@ -144,8 +144,9 @@ public final class MainActivity extends Activity {
                 boolean active=MlogFocusAccessibilityService.current()!=null;
                 boolean zebra=ZebraPassiveMode.enabled(MainActivity.this);
                 boolean ready=adbAuthorized();
-                boolean statusOk=(zebra || (adb && ready)) && active;
-                serviceState.setText(zebra?(active?"Zebra · monitoramento nativo":"Ative a acessibilidade"):!adb?"Ative a leitura privilegiada em Ajustes":
+                boolean experimental=AccessibilityDirectMode.enabled(MainActivity.this);
+                boolean statusOk=(zebra || experimental || (adb && ready)) && active;
+                serviceState.setText(zebra?(active?"Zebra · monitoramento nativo":"Ative a acessibilidade"):experimental?(active?"Acessibilidade experimental ativa":"Ative a acessibilidade"):!adb?"Ative a leitura privilegiada em Ajustes":
                     statusOk?"Bipe ADB pronto":
                     !ready?"Conecte o ADB local":"Ative a acessibilidade");
                 serviceState.setTextColor(statusOk?success:amber);
@@ -456,9 +457,10 @@ public final class MainActivity extends Activity {
     }
     private void refreshSetupWarning(){
         if(setupWarningCard==null || setupWarningLabel==null)return;
-        boolean access=accessibilityReady();boolean floating=LocalAdbBridge.ready();
+        boolean access=accessibilityReady();boolean experimental=AccessibilityDirectMode.enabled(this);
+        boolean floating=experimental || LocalAdbBridge.ready();
         updateSetupStep(setupAccessibilityStep,access,"Acessibilidade");
-        updateSetupStep(setupFloatingStep,floating,"ADB local");
+        updateSetupStep(setupFloatingStep,floating,experimental?"Sem ADB (experimental)":"ADB local");
         setupWarningCard.setVisibility(access && floating?View.GONE:View.VISIBLE);
     }
 
@@ -544,15 +546,15 @@ public final class MainActivity extends Activity {
         if(scannerConnectionStatus==null && scannerConnectionTitle==null)return;
         boolean available=NativeScannerController.isInstalled(this);
         boolean ready=available && prefs.getBoolean(AdbScanMode.PREF,false)
-            && adbAuthorized() && accessibilityReady();
+            && (AccessibilityDirectMode.enabled(this) || adbAuthorized()) && accessibilityReady();
         if(scannerConnectionTitle!=null)scannerConnectionTitle.setText(available?"Leitor disponível":"Leitor não detectado");
         if(scannerConnectionDot!=null){
             scannerConnectionDot.setImageResource(ready?R.drawable.ui_check_circle:R.drawable.ui_alert_circle);
             scannerConnectionDot.setColorFilter(ready?success:amber,android.graphics.PorterDuff.Mode.SRC_IN);
         }
         if(scannerConnectionStatus!=null){
-            scannerConnectionStatus.setText(ready?"Bipe ADB pronto para testar":
-                !available?"Serviço CMX não localizado":"Confira Adb e acessibilidade");
+            scannerConnectionStatus.setText(ready?(AccessibilityDirectMode.enabled(this)?"Bipe experimental: teste no MLOG":"Bipe ADB pronto para testar"):
+                !available?"Serviço CMX não localizado":AccessibilityDirectMode.enabled(this)?"Confira a acessibilidade":"Confira Adb e acessibilidade");
             scannerConnectionStatus.setTextColor(ready?success:amber);
         }
     }
@@ -628,6 +630,11 @@ public final class MainActivity extends Activity {
     private void updateAdbUiStatus(){
         if(adbSettingsStatus==null)return;
         if(ZebraPassiveMode.enabled(this)){adbSettingsStatus.setText("Zebra · monitoramento nativo, sem ADB");adbSettingsStatus.setTextColor(success);return;}
+        if(AccessibilityDirectMode.enabled(this)){
+            boolean accessible=accessibilityReady();
+            adbSettingsStatus.setText(accessible?"Modo experimental ativo · teste no MLOG":"Ative a acessibilidade");
+            adbSettingsStatus.setTextColor(accessible?success:amber);return;
+        }
         boolean ready=adbAuthorized();
         boolean accessible=accessibilityReady();
         boolean statusOk=ready && accessible;
@@ -644,7 +651,7 @@ public final class MainActivity extends Activity {
         
         LinearLayout modeName=column();
         modeName.addView(label("Leitura privilegiada",18,ink,true));
-        modeName.addView(label("ADB local",12,muted,false));
+        modeName.addView(label(AccessibilityDirectMode.enabled(this)?"Acessibilidade direta (experimental)":"Agente local / ADB",12,muted,false));
         LinearLayout.LayoutParams mn=new LinearLayout.LayoutParams(0,-2,1);mn.leftMargin=0;
         lineHead.addView(modeName,mn);mode.addView(lineHead);
         adbSettingsStatus=label("Verificando...",13,muted,true);
@@ -653,7 +660,25 @@ public final class MainActivity extends Activity {
         
         button(mode,"Acessibilidade",false,this::openAccessibilitySettings);
         space(mode,7);
-        check(mode,"Recuperação por Volume","camera_auto_recovery_v348",true);
+        if(!AccessibilityDirectMode.enabled(this))check(mode,"Recuperação por Volume","camera_auto_recovery_v348",true);
+        if(!ZebraPassiveMode.enabled(this)){
+            space(mode,8);
+            subtitle(mode,"Método de bipagem: agente local é o padrão. O modo experimental usa o campo ativo do MLOG sem ADB (Android 13+).");
+            button(mode,AccessibilityDirectMode.enabled(this)?"Voltar ao agente local":"Testar acessibilidade direta",false,()->{
+                if(AccessibilityDirectMode.enabled(this)){changeDirectMode(false);return;}
+                if(Build.VERSION.SDK_INT<33){toast("O teste exige Android 13 ou superior.");return;}
+                new AlertDialog.Builder(this).setTitle("Ativar modo experimental?")
+                    .setMessage("Não exige depuração Wi-Fi. Abra o campo de leitura do MLOG antes de bipar. O pareamento do agente local será preservado. Se não funcionar, volte ao agente local neste menu. Não haverá reenvio automático.")
+                    .setPositiveButton("Ativar teste",(d,w)->changeDirectMode(true))
+                    .setNegativeButton("Cancelar",null).show();
+            });
+            if(AccessibilityDirectMode.enabled(this)){
+                button(mode,prefs.getBoolean(AccessibilityDirectMode.EDITOR_ACTION,false)?"Confirmação: ação do teclado":"Confirmação: Enter",false,()->{
+                    prefs.edit().putBoolean(AccessibilityDirectMode.EDITOR_ACTION,!prefs.getBoolean(AccessibilityDirectMode.EDITOR_ACTION,false)).apply();displayPage();
+                });
+                subtitle(mode,"Se o Enter não finalizar a leitura, teste a ação do teclado. Confira o MLOG antes de repetir. A recuperação por Volume e a instalação via ADB ficam pausadas neste modo.");
+            }
+        }
         button(mode,"Reconfigurar leitor",false,()->toast(NativeScannerController.configure(this)?
             "Leitor reconfigurado.":"Falha ao configurar o leitor."));
 
@@ -684,7 +709,7 @@ public final class MainActivity extends Activity {
         button(advancedRecovery,"Permissões do Android",false,()->startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName()))));
         button(advancedRecovery,"Testar recuperação",false,()->{LocalAdbBridge.retry(this);toast("Verificando recuperação ADB...");});
 
-        if(ZebraPassiveMode.enabled(this)){adb.setVisibility(View.GONE);recovery.setVisibility(View.GONE);}
+        if(ZebraPassiveMode.enabled(this)||AccessibilityDirectMode.enabled(this)){adb.setVisibility(View.GONE);recovery.setVisibility(View.GONE);}
         LinearLayout observations=card();
         LinearLayout obsHead=row();
         
@@ -743,12 +768,30 @@ public final class MainActivity extends Activity {
         LinearLayout zebra=card();sectionHeader(zebra,R.drawable.ui_scan,"Modo Zebra");
         button(zebra,ZebraPassiveMode.enabled(this)?"Zebra: ativado (toque para voltar ao CMX)":"Zebra: ativar modo nativo",false,()->{
             boolean on=!ZebraPassiveMode.enabled(this);
-            if(on){prefs.edit().putBoolean("zebra_saved_adb",prefs.getBoolean(LocalAdbBridge.PREF,false)).putBoolean(ZebraPassiveMode.PREF,true).putBoolean(AdbScanMode.PREF,false).putBoolean(ZebraImeMode.PREF,false).putBoolean(NativeScannerController.PREF,false).apply();LocalAdbBridge.disable(this);}
+            MlogFocusAccessibilityService active=MlogFocusAccessibilityService.current();
+            if(active!=null&&!active.canChangeDirectMode()){toast("Aguarde a conclusão das leituras.");return;}
+            if(on){prefs.edit().putBoolean("zebra_saved_adb",prefs.getBoolean(LocalAdbBridge.PREF,false)).putBoolean(ZebraPassiveMode.PREF,true).putBoolean(AccessibilityDirectMode.PREF,false).putBoolean(AdbScanMode.PREF,false).putBoolean(ZebraImeMode.PREF,false).putBoolean(NativeScannerController.PREF,false).apply();LocalAdbBridge.disable(this);}
             else {prefs.edit().putBoolean(ZebraPassiveMode.PREF,false).putBoolean(AdbScanMode.PREF,true).putBoolean(NativeScannerController.PREF,true).putBoolean(LocalAdbBridge.PREF,prefs.getBoolean("zebra_saved_adb",false)).apply();NativeScannerController.configure(this);LocalAdbBridge.retry(this);}
             MlogFocusAccessibilityService svc=MlogFocusAccessibilityService.current();if(svc!=null)svc.prepareAdb();displayPage();
         });
         if(ZebraPassiveMode.enabled(this))subtitle(zebra,"DataWedge: mantenha saída por teclado para o MLOG e habilite Intent Broadcast br.com.seridoplast.mlogbridge.ZEBRA_SCAN. O Bridge não injeta teclas.");
 
+    }
+    private void changeDirectMode(boolean on){
+        if(ZebraPassiveMode.enabled(this) || (on && Build.VERSION.SDK_INT<33))return;
+        MlogFocusAccessibilityService service=MlogFocusAccessibilityService.current();
+        if((service!=null && !service.canChangeDirectMode()) || LocalAdbBridge.checking()){
+            toast("Aguarde a leitura ou a conexão atual terminar.");return;
+        }
+        prefs.edit().putBoolean(AccessibilityDirectMode.PREF,on)
+            .putBoolean(AdbScanMode.PREF,true).putBoolean(ZebraImeMode.PREF,false)
+            .putBoolean(NativeScannerController.PREF,true).apply();
+        AdbConnectionNotice.clear(this);
+        NativeScannerController.configure(this);
+        if(service!=null)service.prepareAdb();
+        if(!on)LocalAdbBridge.retry(this);
+        displayPage();
+        toast(on?"Modo experimental ativo. Abra o MLOG e teste.":"Agente local selecionado.");
     }
     private void sectionHeader(LinearLayout dest,int drawable,String text){
         LinearLayout h=row();TextView title=label(text,17,ink,true);

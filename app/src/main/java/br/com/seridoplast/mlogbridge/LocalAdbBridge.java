@@ -59,7 +59,7 @@ final class LocalAdbBridge {
     private static volatile boolean lastLocalReady;
     private static volatile String status="Não pareado";
     private LocalAdbBridge(){}
-    static boolean enabled(Context c){return !ZebraPassiveMode.enabled(c) && Build.VERSION.SDK_INT>=30 && prefs(c).getBoolean(PREF,false);}
+    static boolean enabled(Context c){return !ZebraPassiveMode.enabled(c) && !AccessibilityDirectMode.enabled(c) && Build.VERSION.SDK_INT>=30 && prefs(c).getBoolean(PREF,false);}
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE);}
     // Operational readiness differs from transport readiness (APK installer still needs ADB).
     static boolean ready(){return pairing==null && (OfflineShell.ready() || transportReady());}
@@ -179,6 +179,7 @@ final class LocalAdbBridge {
     }
     static void pair(Context context,String host,int port,String code,PairCallback cb){
         Context c=context.getApplicationContext();
+        if(AccessibilityDirectMode.enabled(c)){cb.done(false,"Volte ao modo Agente local antes de parear.");return;}
         if(Build.VERSION.SDK_INT<30 || port<1 || port>65535 || code==null || !code.matches("[0-9]{6}")){cb.done(false,"Informe a porta de pareamento e o código de seis dígitos.");return;}
         final PairAttempt attempt=new PairAttempt(cb);
         synchronized(PAIR_LOCK){

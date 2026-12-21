@@ -345,6 +345,13 @@ jobs:
           cd operador-windows
           go test ./...
 
+      - name: Testar bipagem por acessibilidade experimental
+        shell: bash
+        run: |
+          mkdir -p /tmp/bridge-direct-input
+          javac -d /tmp/bridge-direct-input app/src/main/java/br/com/seridoplast/mlogbridge/AccessibilityDirectPolicy.java tests/AccessibilityDirectPolicyTest.java
+          java -cp /tmp/bridge-direct-input br.com.seridoplast.mlogbridge.AccessibilityDirectPolicyTest
+
       - name: Compilar APK de producao com assinatura fixa
         env:
           BRIDGE_SIGNING_STORE_PASSWORD: ${{ secrets.BRIDGE_KEYSTORE_PASSWORD }}

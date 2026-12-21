@@ -122,10 +122,10 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
     // Monitorar a janela de IME em intervalos curtos enquanto Adb e usado.
     private final Runnable keyboardWindowWatcher=new Runnable(){
         @Override public void run(){
-            if(prefs().getBoolean(AdbScanMode.PREF,false) &&
+            if(prefs().getBoolean(AdbScanMode.PREF,false) && !AccessibilityDirectMode.enabled(MlogFocusAccessibilityService.this) &&
                !recoveryPolicy.isRecovering()){
                 observeImeVisibility(isImeVisible());
-            }else if(!prefs().getBoolean(AdbScanMode.PREF,false)){
+            }else if(!prefs().getBoolean(AdbScanMode.PREF,false) || AccessibilityDirectMode.enabled(MlogFocusAccessibilityService.this)){
                 recoveryPolicy.resetKeyboard();
             }
             main.postDelayed(this,VOLUME_KEYBOARD_POLL_MS);
@@ -133,7 +133,7 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
     };
 
     private void observeAndroidKeyboard(AccessibilityEvent event){
-        if(event==null || !prefs().getBoolean(AdbScanMode.PREF,false) ||
+        if(event==null || !prefs().getBoolean(AdbScanMode.PREF,false) || AccessibilityDirectMode.enabled(this) ||
            recoveryPolicy.isRecovering())return;
         int kind=event.getEventType();
         if(kind!=AccessibilityEvent.TYPE_WINDOWS_CHANGED &&
@@ -199,7 +199,7 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
     }
 
     private void startVolumeRecovery(boolean manual,String reason){
-        if(!prefs().getBoolean(AdbScanMode.PREF,false) ||
+        if(!prefs().getBoolean(AdbScanMode.PREF,false) || AccessibilityDirectMode.enabled(this) ||
            (!manual && !prefs().getBoolean("camera_auto_recovery_v348",true)))return;
         long now=SystemClock.elapsedRealtime();
         if(recoveryPolicy.isRecovering()){
@@ -590,6 +590,10 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
                     lastMlogInteractionAt=lastPhysicalAdbScanAt;
                     // Cancela recuperacao pendente se houve nova leitura.
                     ++recoveryEpoch;
+                    if(AccessibilityDirectMode.enabled(MlogFocusAccessibilityService.this)){
+                        directAccessibilityScan(raw,active);
+                        return; // Exclusive route: never fall through to local agent.
+                    }
                     if(recoveryPolicy.isRecovering()){
                         trace("VOLUME_RECOVERY_SCAN_BLOCKED_NO_REPLAY");
                         status("Leitura durante recuperacao de Volume: nao enviada. Bipe novamente.");
@@ -753,6 +757,80 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
                 if(!applied)status("Leitor nativo indisponivel; verifique o servico Hikrobot.");
             }
         }catch(RuntimeException e){status("Falha ao registrar o broadcast do scanner.");}
+    }
+
+    boolean canChangeDirectMode(){
+        return (adbScan==null || !adbScan.hasPendingScans()) &&
+            !adbBatchActive && !recoveryPolicy.isRecovering();
+    }
+
+    private void directAccessibilityScan(String raw,AccessibilityNodeInfo root){
+        // Same cleaning and classification as the local-agent path. No visual
+        // receipt, no keyboard replacement, no click and no automatic replay.
+        if(Build.VERSION.SDK_INT<33)return;
+        String code=AdbBarcodePayload.prepare(raw);
+        ProductivityLog.Event event=null;
+        try{
+            ScreenInfo screen=inspect(root);
+            String kind=ProductivityPolicy.kind(screen.screen,screen.login||screen.dialog,code);
+            if(!screen.login && MlogLoginIdentityPolicy.authenticatedScreen(screen.screen))
+                updateFooterMlogOperator(root);
+            event=ProductivityLog.capture(this,kind,code,
+                "product".equals(kind)?productivityOrderOnScreen(root):"",screen.screen);
+            if(!AdbScanMode.supported(code) || kind.isEmpty() || isBlockingOverlay(root)){
+                directRejected(event,"Tela ou código não reconhecido. Abra o campo de leitura.");return;
+            }
+            InputMethod method=getInputMethod();
+            EditorInfo editor=method==null?null:method.getCurrentInputEditorInfo();
+            InputMethod.AccessibilityInputConnection connection=method==null?null:method.getCurrentInputConnection();
+            if(editor==null || connection==null || !ScanCoordinator.TARGET.equals(editor.packageName)
+                || !AccessibilityDirectPolicy.editorTypeAllowed(editor.inputType)){
+                directRejected(event,"Campo de leitura do MLOG não está ativo.");return;
+            }
+            // When available, the focused node gives an additional sensitive-field
+            // and busy-field guard. Flutter may expose the IME but not a node.
+            AccessibilityNodeInfo focused=root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if(focused!=null){
+                try{
+                    CharSequence existing=focused.getText();
+                    if(focused.isPassword() || blockedLabel(tag(focused)) ||
+                        (focused.isEditable() && !focused.isShowingHintText() &&
+                         existing!=null && existing.length()!=0)){
+                        directRejected(event,"Campo protegido ou preenchido. Confira o MLOG.");return;
+                    }
+                }finally{focused.recycle();}
+            }
+            int confirmation=AccessibilityDirectPolicy.confirmation(
+                prefs().getBoolean(AccessibilityDirectMode.EDITOR_ACTION,false),editor.imeOptions,editor.actionId);
+            if(confirmation==AccessibilityDirectPolicy.UNSUPPORTED){
+                directRejected(event,"Ação do teclado indisponível. Selecione Enter em Ajustes.");return;
+            }
+            // Keep the updater's existing idle marker; do not change the user's input method.
+            prefs().edit().putLong("bridge_last_adb_scan_wall",System.currentTimeMillis()).apply();
+            boolean sent=AccessibilityDirectPolicy.dispatch(code,confirmation,new AccessibilityDirectPolicy.Delivery(){
+                @Override public void commit(String value){connection.commitText(value,1,null);}
+                @Override public void confirm(int action){
+                    if(action!=AccessibilityDirectPolicy.ENTER){connection.performEditorAction(action);return;}
+                    long now=SystemClock.uptimeMillis();
+                    connection.sendKeyEvent(new KeyEvent(now,now,KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_ENTER,0,0,0,0,KeyEvent.FLAG_SOFT_KEYBOARD));
+                    connection.sendKeyEvent(new KeyEvent(now,now+1,KeyEvent.ACTION_UP,KeyEvent.KEYCODE_ENTER,0,0,0,0,KeyEvent.FLAG_SOFT_KEYBOARD));
+                }
+            });
+            if(sent){
+                trace("DIRECT_ACCESSIBILITY_SUBMITTED_NO_MLOG_RECEIPT");
+                ProductivityLog.record(this,event);
+                status("Leitura enviada pela acessibilidade experimental.");
+            }else directRejected(event,"Envio incerto. Confira o campo antes de bipar novamente.");
+            ProductivityLog.tick(this);
+        }catch(RuntimeException exception){
+            directRejected(event,"Falha no modo experimental. Confira o MLOG antes de repetir.");
+        }
+    }
+
+    private void directRejected(ProductivityLog.Event event,String reason){
+        trace("DIRECT_ACCESSIBILITY_BLOCKED_OR_UNCERTAIN");
+        ProductivityLog.audit(this,event,"failed");
+        status(reason);
     }
 
     void prepareAdb(){
