@@ -30,8 +30,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-import android.view.inputmethod.InputMethodManager;
-import android.view.inputmethod.InputMethodInfo;
+
 import java.util.List;
 import java.util.ArrayDeque;
 import java.text.SimpleDateFormat;
@@ -70,8 +69,7 @@ public final class MainActivity extends Activity {
     private static final int MAX_RECENT_READS = 4;
     private LinearLayout setupWarningCard;
     private TextView setupWarningLabel;
-    private TextView setupAccessibilityStep, setupKeyboardEnabledStep,
-            setupKeyboardSelectedStep, setupFloatingStep;
+    private TextView setupAccessibilityStep, setupFloatingStep;
     private boolean receiving;
     private int scanCount;
     private String lastSample;
@@ -147,11 +145,12 @@ public final class MainActivity extends Activity {
                 boolean experimental=AccessibilityDirectMode.enabled(MainActivity.this);
                 boolean statusOk=(zebra || experimental || (adb && ready)) && active;
                 serviceState.setText(zebra?(active?"Zebra · monitoramento nativo":"Ative a acessibilidade"):experimental?(active?"Acessibilidade experimental ativa":"Ative a acessibilidade"):!adb?"Ative a leitura privilegiada em Ajustes":
-                    statusOk?"Bipe ADB pronto":
+                    statusOk?readingState():
                     !ready?"Conecte o ADB local":"Ative a acessibilidade");
-                serviceState.setTextColor(statusOk?success:amber);
+                int tone=statusOk?0xff86efc2:0xffffd482;
+                serviceState.setTextColor(tone);
                 leadingIcon(serviceState,statusOk?R.drawable.ui_check_circle:R.drawable.ui_alert_circle,
-                    statusOk?success:amber,16);
+                    tone,16);
             }
             if(prefs.getBoolean(AdbScanMode.PREF,false))
                 LocalAdbBridge.tick(MainActivity.this);
@@ -385,7 +384,7 @@ public final class MainActivity extends Activity {
         barcodeFieldsStatus=null;serviceState=null;adbSettingsStatus=null;scannerConnectionStatus=null;
         scannerConnectionTitle=null;scannerConnectionDot=null;scanHint=null;historyCount=null;
         recentReadsList=null;lastRenderedRead="";setupWarningCard=null;setupWarningLabel=null;
-        setupAccessibilityStep=null;setupKeyboardEnabledStep=null;setupKeyboardSelectedStep=null;setupFloatingStep=null;
+        setupAccessibilityStep=null;setupFloatingStep=null;
         if(page==0)home();else if(page==1)settings();else if(page==2)diagnostic();else if(page==4)statistics();else about();
     }
     private void show(int p){page=p;displayPage();}
@@ -405,24 +404,8 @@ public final class MainActivity extends Activity {
     private boolean accessibilityReady(){
         return MlogFocusAccessibilityService.current()!=null;
     }
-    private boolean keyboardEnabled(){
-        InputMethodManager manager=(InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE);
-        if(manager==null)return false;
-        for(InputMethodInfo ime:manager.getEnabledInputMethodList()){
-            if(getPackageName().equals(ime.getPackageName()))return true;
-        }
-        return false;
-    }
-    private boolean keyboardSelected(){
-        String selected=Settings.Secure.getString(getContentResolver(),Settings.Secure.DEFAULT_INPUT_METHOD);
-        return keyboardEnabled() && selected!=null && selected.startsWith(getPackageName()+"/");
-    }
-    private boolean keyboardReady(){return keyboardSelected();}
     private void openAccessibilitySettings(){
         startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-    }
-    private void openKeyboardSettings(){
-        startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
     }
     /** Cada autorização mostra um check verde ASSIM QUE o Android confirmar. */
     private TextView setupStep(String title,Runnable open){
@@ -459,9 +442,11 @@ public final class MainActivity extends Activity {
     private void refreshSetupWarning(){
         if(setupWarningCard==null || setupWarningLabel==null)return;
         boolean access=accessibilityReady();boolean experimental=AccessibilityDirectMode.enabled(this);
-        boolean floating=experimental || LocalAdbBridge.ready();
+        boolean zebra=ZebraPassiveMode.enabled(this);
+        boolean floating=zebra || experimental || LocalAdbBridge.ready();
         updateSetupStep(setupAccessibilityStep,access,"Acessibilidade");
         updateSetupStep(setupFloatingStep,floating,experimental?"Sem ADB (experimental)":"ADB local");
+        setupFloatingStep.setVisibility(zebra?View.GONE:View.VISIBLE);
         setupWarningCard.setVisibility(access && floating?View.GONE:View.VISIBLE);
     }
 
@@ -487,26 +472,20 @@ public final class MainActivity extends Activity {
         topCard.addView(top);
 
         LinearLayout testCard=column();
-        testCard.setPadding(dp(20),dp(26),dp(20),dp(20));
+        testCard.setPadding(dp(16),dp(17),dp(16),dp(16));
         testCard.setBackground(gradient(0xff17376b,0xff101e40,26));testCard.setElevation(dp(5));
         LinearLayout.LayoutParams tc=new LinearLayout.LayoutParams(-1,-2);tc.bottomMargin=dp(15);
         content.addView(testCard,tc);
-        LinearLayout iconBar=row();iconBar.setGravity(Gravity.CENTER);
-        LinearLayout circle=row();circle.setGravity(Gravity.CENTER);
-        circle.setBackground(shape(0xff294c85,0,18));
-        circle.addView(icon(R.drawable.ui_scan,0xffcfe2ff,31));
-        iconBar.addView(circle,new LinearLayout.LayoutParams(dp(66),dp(66)));
-        // Ícone de leitura mantido somente na navegação.
         TextView heroTitle=label("Testar leitura",21,0xffffffff,true);
         heroTitle.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams htp=new LinearLayout.LayoutParams(-1,-2);htp.topMargin=dp(12);
+        LinearLayout.LayoutParams htp=new LinearLayout.LayoutParams(-1,-2);htp.topMargin=dp(0);
         testCard.addView(heroTitle,htp);
         scanHint=label("Aponte e bipe um código",13,0xffbdd0ef,false);
         scanHint.setGravity(Gravity.CENTER);space(testCard,4);testCard.addView(scanHint);
         LinearLayout codePlate=column();
         codePlate.setPadding(dp(13),dp(14),dp(13),dp(14));
         codePlate.setBackground(shape(0xff233d69,0xff315282,16));
-        LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-1,-2);cp.topMargin=dp(20);
+        LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-1,-2);cp.topMargin=dp(12);
         testCard.addView(codePlate,cp);
         preview=label("Aguardando...",20,0xffffffff,true);
         preview.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);
@@ -514,7 +493,7 @@ public final class MainActivity extends Activity {
         codePlate.addView(preview);
         lastStatus=label("Nenhuma leitura ainda",12,0xffbdd0ef,false);
         lastStatus.setGravity(Gravity.CENTER);space(codePlate,5);codePlate.addView(lastStatus);
-        serviceState=label("Verificando Bipe ADB...",12,0xffb9d1fc,false);
+        serviceState=label("Verificando leitura…",12,0xffb9d1fc,false);
         serviceState.setGravity(Gravity.CENTER);space(testCard,12);testCard.addView(serviceState);
         LinearLayout actions=row();actions.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams alp=new LinearLayout.LayoutParams(-1,-2);alp.topMargin=dp(17);
@@ -527,7 +506,8 @@ public final class MainActivity extends Activity {
         LinearLayout recentHead=row();
         
         TextView recentTitle=label("Últimas leituras",17,ink,true);
-        LinearLayout.LayoutParams rtp=new LinearLayout.LayoutParams(0,-2,1);rtp.leftMargin=0;
+        LinearLayout.LayoutParams rtp=new LinearLayout.LayoutParams(0,-2,1);rtp.leftMargin=dp(9);
+        recentHead.addView(icon(R.drawable.ui_scan,primary,19));
         recentHead.addView(recentTitle,rtp);
         historyCount=capsule("0/4",primary,primarySoft);
         recentHead.addView(historyCount);
@@ -545,16 +525,17 @@ public final class MainActivity extends Activity {
 
     private void refreshScannerStatus(){
         if(scannerConnectionStatus==null && scannerConnectionTitle==null)return;
-        boolean available=NativeScannerController.isInstalled(this);
-        boolean ready=available && prefs.getBoolean(AdbScanMode.PREF,false)
-            && (AccessibilityDirectMode.enabled(this) || adbAuthorized()) && accessibilityReady();
-        if(scannerConnectionTitle!=null)scannerConnectionTitle.setText(available?"Leitor disponível":"Leitor não detectado");
+        boolean zebra=ZebraPassiveMode.enabled(this);
+        boolean available=zebra || NativeScannerController.isInstalled(this);
+        boolean ready=accessibilityReady() && (zebra || (available && prefs.getBoolean(AdbScanMode.PREF,false)
+            && (AccessibilityDirectMode.enabled(this) || adbAuthorized())));
+        if(scannerConnectionTitle!=null)scannerConnectionTitle.setText(zebra?"Modo Zebra":available?"Leitor disponível":"Leitor não detectado");
         if(scannerConnectionDot!=null){
             scannerConnectionDot.setImageResource(ready?R.drawable.ui_check_circle:R.drawable.ui_alert_circle);
             scannerConnectionDot.setColorFilter(ready?success:amber,android.graphics.PorterDuff.Mode.SRC_IN);
         }
         if(scannerConnectionStatus!=null){
-            scannerConnectionStatus.setText(ready?(AccessibilityDirectMode.enabled(this)?"Bipe experimental: teste no MLOG":"Bipe ADB pronto para testar"):
+            scannerConnectionStatus.setText(zebra?(ready?"Teste uma leitura no MLOG":"Ative a acessibilidade"):ready?(AccessibilityDirectMode.enabled(this)?"Bipe experimental: teste no MLOG":readingState()):
                 !available?"Serviço CMX não localizado":AccessibilityDirectMode.enabled(this)?"Confira a acessibilidade":"Confira Adb e acessibilidade");
             scannerConnectionStatus.setTextColor(ready?success:amber);
         }
@@ -620,11 +601,9 @@ public final class MainActivity extends Activity {
         }
     }
 
-    /** Os tres caminhos sao mutuamente exclusivos:
-     * (A) Antigo = broadcast + acessibilidade; (B) Zebra Profile0 = CMX keyboard;
-     * (C) Zebra IME = broadcast + teclado Bridge envia KeyEvents ao editor MLOG.
-     * IMPORTANTE: (C) nao injeta teclas globais e exige InputConnection focada.
-     */
+    private String readingState(){
+        return OfflineShell.ready()?"Agente local ativo":LocalAdbBridge.validating()?"Verificando resposta do ADB":"ADB ativo · recuperando agente";
+    }
     private boolean adbAuthorized(){
         return LocalAdbBridge.ready();
     }
@@ -639,7 +618,7 @@ public final class MainActivity extends Activity {
         boolean ready=adbAuthorized();
         boolean accessible=accessibilityReady();
         boolean statusOk=ready && accessible;
-        adbSettingsStatus.setText(statusOk?"ADB local pronto":
+        adbSettingsStatus.setText(statusOk?readingState():
             !ready?"Conecte o ADB local":"Ative a acessibilidade");
         adbSettingsStatus.setTextColor(statusOk?success:amber);
         leadingIcon(adbSettingsStatus,statusOk?R.drawable.ui_check_circle:R.drawable.ui_alert_circle,
@@ -651,8 +630,8 @@ public final class MainActivity extends Activity {
         LinearLayout lineHead=row();
         
         LinearLayout modeName=column();
-        modeName.addView(label("Leitura privilegiada",18,ink,true));
-        modeName.addView(label(AccessibilityDirectMode.enabled(this)?"Acessibilidade direta (experimental)":"Agente local / ADB",12,muted,false));
+        modeName.addView(label(ZebraPassiveMode.enabled(this)?"Leitor Zebra":"Leitor CMX",18,ink,true));
+        modeName.addView(label(ZebraPassiveMode.enabled(this)?"DataWedge":AccessibilityDirectMode.enabled(this)?"Acessibilidade direta (experimental)":"Agente local · ADB de apoio",12,muted,false));
         LinearLayout.LayoutParams mn=new LinearLayout.LayoutParams(0,-2,1);mn.leftMargin=0;
         lineHead.addView(modeName,mn);mode.addView(lineHead);
         adbSettingsStatus=label("Verificando...",13,muted,true);
@@ -661,23 +640,26 @@ public final class MainActivity extends Activity {
         
         button(mode,"Acessibilidade",false,this::openAccessibilitySettings);
         space(mode,7);
-        if(!AccessibilityDirectMode.enabled(this))check(mode,"Recuperação por Volume","camera_auto_recovery_v348",true);
-        button(mode,"Reconfigurar leitor",false,()->toast(NativeScannerController.configure(this)?
+        if(!ZebraPassiveMode.enabled(this) && !AccessibilityDirectMode.enabled(this))check(mode,"Recuperação por Volume","camera_auto_recovery_v348",true);
+        if(!ZebraPassiveMode.enabled(this))button(mode,"Reconfigurar leitor",false,()->toast(NativeScannerController.configure(this)?
             "Leitor reconfigurado.":"Falha ao configurar o leitor."));
 
         LinearLayout adb=card();
         sectionHeader(adb,R.drawable.ui_terminal,"Conexão ADB");
         adbStatus=label(LocalAdbBridge.status(),13,muted,false);space(adb,10);adb.addView(adbStatus);
         
-        button(adb,LocalAdbBridge.tcpMode(this)?"Transporte: TCP/IP (5555)":"Transporte: Wi-Fi",true,()->{
+        button(adb,LocalAdbBridge.tcpMode(this)?"Híbrido · TCP local + Wi-Fi":"Transporte · Wi-Fi",true,()->{
             if(LocalAdbBridge.tcpMode(this)){LocalAdbBridge.selectTcpMode(this,false);displayPage();return;}
-            new AlertDialog.Builder(this).setTitle("Ativar TCP/IP?")
-                .setMessage("Configure pelo USB: adb tcpip 5555. Use apenas em rede protegida: a porta pode ficar exposta. Autorize a chave do Bridge se solicitado.")
+            new AlertDialog.Builder(this).setTitle("Ativar modo híbrido?")
+                .setMessage("Tenta a porta 5555 se já estiver ativa e depois o ADB Wi-Fi. A porta pode ficar exposta na rede. Use apenas em rede protegida.")
                 .setPositiveButton("Ativar",(d,w)->{LocalAdbBridge.selectTcpMode(this,true);displayPage();})
                 .setNegativeButton("Cancelar",null).show();
         });
         button(adb,"Parear Wi-Fi",false,()->LocalAdbPairReceiver.showPairing(this));
-        button(adb,"Procurar / reconectar",false,()->{LocalAdbBridge.retry(this);toast("Verificando serviço local e ADB sob demanda...");});
+        button(adb,"Verificar conexão",false,()->{
+            if(!LocalAdbBridge.enabled(this)){toast("Ative ou pareie o ADB primeiro.");return;}
+            LocalAdbBridge.verifyNow(this);toast("Verificando o agente local…");
+        });
         LinearLayout advancedAdb=column();advancedAdb.setVisibility(View.GONE);
         button(adb,"Opções avançadas",false,()->advancedAdb.setVisibility(advancedAdb.getVisibility()==View.GONE?View.VISIBLE:View.GONE));
         adb.addView(advancedAdb);
@@ -696,7 +678,7 @@ public final class MainActivity extends Activity {
         recovery.addView(advancedRecovery);
         button(advancedRecovery,"Remover redes e desativar",false,()->{AdbWifiRecovery.clear(this);displayPage();});
         button(advancedRecovery,"Permissões do Android",false,()->startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName()))));
-        button(advancedRecovery,"Testar recuperação",false,()->{LocalAdbBridge.retry(this);toast("Verificando recuperação ADB...");});
+        button(advancedRecovery,"Testar recuperação",false,()->{LocalAdbBridge.verifyNow(this);toast("Verificando recuperação ADB...");});
 
         if(ZebraPassiveMode.enabled(this)||AccessibilityDirectMode.enabled(this)){adb.setVisibility(View.GONE);recovery.setVisibility(View.GONE);}
         LinearLayout observations=card();
@@ -754,36 +736,22 @@ public final class MainActivity extends Activity {
         }
         space(appearance,12);appearance.addView(themes);
         LinearLayout zebra=card();sectionHeader(zebra,R.drawable.ui_scan,"Modo Zebra");
-        button(zebra,ZebraPassiveMode.enabled(this)?"Zebra: ativado (toque para voltar ao CMX)":"Zebra: ativar modo nativo",false,()->{
+        button(zebra,ZebraPassiveMode.enabled(this)?"Voltar ao modo CMX":"Ativar modo Zebra",false,()->requirePassword(true,()->{
             boolean on=!ZebraPassiveMode.enabled(this);
             MlogFocusAccessibilityService active=MlogFocusAccessibilityService.current();
             if(active!=null&&!active.canChangeDirectMode()){toast("Aguarde a conclusão das leituras.");return;}
             if(on){prefs.edit().putBoolean("zebra_saved_adb",prefs.getBoolean(LocalAdbBridge.PREF,false)).putBoolean(ZebraPassiveMode.PREF,true).putBoolean(AccessibilityDirectMode.PREF,false).putBoolean(AdbScanMode.PREF,false).putBoolean(ZebraImeMode.PREF,false).putBoolean(NativeScannerController.PREF,false).apply();LocalAdbBridge.disable(this);}
             else {prefs.edit().putBoolean(ZebraPassiveMode.PREF,false).putBoolean(AdbScanMode.PREF,true).putBoolean(NativeScannerController.PREF,true).putBoolean(LocalAdbBridge.PREF,prefs.getBoolean("zebra_saved_adb",false)).apply();NativeScannerController.configure(this);LocalAdbBridge.retry(this);}
             MlogFocusAccessibilityService svc=MlogFocusAccessibilityService.current();if(svc!=null)svc.prepareAdb();displayPage();
-        });
+        }));
         if(ZebraPassiveMode.enabled(this))subtitle(zebra,"DataWedge: mantenha saída por teclado para o MLOG e habilite Intent Broadcast br.com.seridoplast.mlogbridge.ZEBRA_SCAN. O Bridge não injeta teclas.");
 
     }
-    private void changeDirectMode(boolean on){
-        if(ZebraPassiveMode.enabled(this) || (on && Build.VERSION.SDK_INT<33))return;
-        MlogFocusAccessibilityService service=MlogFocusAccessibilityService.current();
-        if((service!=null && !service.canChangeDirectMode()) || LocalAdbBridge.checking()){
-            toast("Aguarde a leitura ou a conexão atual terminar.");return;
-        }
-        prefs.edit().putBoolean(AccessibilityDirectMode.PREF,on)
-            .putBoolean(AdbScanMode.PREF,true).putBoolean(ZebraImeMode.PREF,false)
-            .putBoolean(NativeScannerController.PREF,true).apply();
-        AdbConnectionNotice.clear(this);
-        NativeScannerController.configure(this);
-        if(service!=null)service.prepareAdb();
-        if(!on)LocalAdbBridge.retry(this);
-        displayPage();
-        toast(on?"Modo experimental ativo. Abra o MLOG e teste.":"Agente local selecionado.");
-    }
     private void sectionHeader(LinearLayout dest,int drawable,String text){
-        LinearLayout h=row();TextView title=label(text,17,ink,true);
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);lp.leftMargin=0;h.addView(title,lp);dest.addView(h);
+        LinearLayout h=row();h.setGravity(Gravity.CENTER_VERTICAL);
+        h.addView(icon(drawable,primary,20));
+        TextView title=label(text,17,ink,true);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);lp.leftMargin=dp(9);h.addView(title,lp);dest.addView(h);
     }
     private void authorizeRecoveryNetwork(){
         if(!LocalAdbBridge.enabled(this)){toast("Pareie o ADB primeiro.");return;}
@@ -885,21 +853,30 @@ public final class MainActivity extends Activity {
         if(githubUpdateStatus!=null) githubUpdateStatus.setText(text);
     }
     private void requireDebugPassword(Runnable action){
-        if(DebugUpdateAccess.allowed()){action.run();return;}
+        requirePassword(false,action);
+    }
+    private void requirePassword(boolean zebra,Runnable action){
+        if(!zebra && DebugUpdateAccess.allowed()){action.run();return;}
         EditText field=new EditText(this);
         field.setSingleLine(true);
+        field.setSaveEnabled(false);
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        field.setHint("Senha de Atualizações");
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         int padding=dp(18);
         field.setPadding(padding,padding,padding,padding);
         new AlertDialog.Builder(this)
-            .setTitle("Autorizar pre-release")
-            .setMessage("Somente instalacao manual. Senha nao armazenada.")
+            .setTitle(zebra?(ZebraPassiveMode.enabled(this)?"Voltar ao modo CMX?":"Ativar modo Zebra?"):"Autorizar versão de teste")
             .setView(field)
             .setPositiveButton("Autorizar",(d,w)->{
-                boolean ok=DebugUpdateAccess.unlock(field.getText().toString());
-                field.getText().clear();
+                boolean ok;
+                try{ok=DebugUpdateAccess.unlock(field.getText().toString());}
+                finally{
+                    if(zebra)DebugUpdateAccess.lock();
+                    field.getText().clear();
+                }
                 if(ok)action.run();
-                else {setUpdateStatus("Senha incorreta.");toast("Senha incorreta.");}
+                else {if(!zebra)setUpdateStatus("Senha incorreta.");toast("Senha incorreta.");}
             })
             .setNegativeButton("Cancelar",null).show();
     }

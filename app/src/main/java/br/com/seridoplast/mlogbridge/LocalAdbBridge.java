@@ -48,13 +48,42 @@ final class LocalAdbBridge {
     private static volatile long lastCheck;
     private static volatile long lastNetworkWake=-30000L;
     private static final AtomicBoolean recoveryUrgent=new AtomicBoolean();
-    private static ScheduledFuture<?> recoveryWake;
+    private static ScheduledFuture<?> recoveryWake,heartbeat;
+    private static synchronized void monitor(Context c){
+        if(!enabled(c)||(heartbeat!=null&&!heartbeat.isDone()))return;
+        heartbeat=WATCH.scheduleWithFixedDelay(()->{
+            try{
+                if(!enabled(c)){stopMonitor(c);return;}
+                if(pairing==null){
+                    if(OfflineShell.ready())OfflineShell.tick(c);
+                    else tick(c);
+                }
+            }catch(RuntimeException ex){android.util.Log.w(TAG,"Monitor: "+ex.getClass().getSimpleName());}
+        },2,2,TimeUnit.SECONDS);
+    }
+    private static synchronized void stopMonitor(Context c){
+        if(enabled(c))return;
+        if(heartbeat!=null)heartbeat.cancel(false);
+        if(recoveryWake!=null)recoveryWake.cancel(false);
+        heartbeat=null;recoveryWake=null;
+    }
+    static void verifyNow(Context context){
+        Context c=context.getApplicationContext();
+        if(!enabled(c)||pairing!=null)return;
+        OfflineShell.verifyNow(c);
+        if(!OfflineShell.ready()){requestValidation();HEALTH.wake();}
+        retry(c);
+    }
+    private static long recoveryDelay(){
+        return BridgeRecovery420.retry(transportReady(),validateRequested,OfflineShell.retryDelay(),HEALTH.retryDelay());
+    }
+    static boolean validating(){return validateRequested&&transportReady()&&!OfflineShell.ready();}
     private static synchronized void scheduleRecovery(Context c){
         if(recoveryWake!=null)recoveryWake.cancel(false);
         if(!enabled(c)||pairing!=null||OfflineShell.ready())return;
         boolean urgent=recoveryUrgent.getAndSet(false);
         if(urgent)lastCheck=0;
-        long delay=urgent?250L:transportReady()?OfflineShell.retryDelay()+100L:HEALTH.retryDelay()+100L;
+        long delay=urgent?250L:recoveryDelay()+100L;
         recoveryWake=WATCH.schedule(()->tick(c),delay,TimeUnit.MILLISECONDS);
     }
     private static volatile boolean lastLocalReady;
@@ -67,10 +96,11 @@ final class LocalAdbBridge {
     static boolean transportReady(){Manager m=manager;return pairing==null && connected && m!=null && m.isConnected();}
     static String status(){return pairing==null && OfflineShell.ready()?
         (transportReady()?"Serviço local ativo · ADB disponível":"Serviço local ativo · ADB em espera"):
-        (transportReady()?"ADB conectado · serviço offline ainda não confirmado":status);}
+        validating()?"Verificando resposta do ADB":(transportReady()?"ADB conectado · serviço offline ainda não confirmado":status);}
     static void tick(Context context){
         Context c=context.getApplicationContext();
         if(!enabled(c) || pairing!=null)return;
+        monitor(c);
         OfflineShell.tick(c);
         AdbNetworkWatch.start(c);
         boolean local=OfflineShell.ready();
@@ -85,7 +115,7 @@ final class LocalAdbBridge {
             }
         }
         long now=SystemClock.elapsedRealtime();
-        long delay=transportReady()&&!validateRequested?(local?30_000L:OfflineShell.retryDelay()):HEALTH.retryDelay();
+        long delay=local&&transportReady()&&!validateRequested?30_000L:recoveryDelay();
         if(lastCheck!=0 && now-lastCheck<delay)return;
         if(!checking.compareAndSet(false,true))return;
         recoveryUrgent.set(false);lastCheck=now;
@@ -112,7 +142,7 @@ final class LocalAdbBridge {
         DiagnosticMonitor.backendResult(c,"Agente local",false,"perda: "+reason);
         WATCH.execute(()->{
             if(!enabled(c)||pairing!=null||OfflineShell.ready())return;
-            HEALTH.wake();lastCheck=0;recoveryUrgent.set(true);
+            requestValidation();HEALTH.wake();lastCheck=0;recoveryUrgent.set(true);
             if(!checking.get())tick(c);
         });
     }
@@ -162,6 +192,7 @@ final class LocalAdbBridge {
             if(current!=null)finishPair(current,false,"Pareamento cancelado");
             prefs(context).edit().putBoolean(PREF,false).apply();connected=false;status="Desativado";
             HEALTH.reset();recoveryUrgent.set(false);AdbWifiRecovery.transportHealthy();validateRequested=false;lastLocalReady=false;AdbConnectionNotice.clear(context);
+            stopMonitor(context);
             OfflineShell.disable(context);
         }
         IO.execute(()->{try{if(manager!=null)manager.disconnect();}catch(Exception ignored){}});
@@ -234,6 +265,7 @@ final class LocalAdbBridge {
     }
     private static void connectionFailure(Throwable ex){
         android.util.Log.w(TAG,"Conexão falhou: "+ex.getClass().getSimpleName());
+        if(isAuthorizationFailure(ex)){failed("Verifique a autorização do ADB no coletor");return;}
         failed("Pareado; conexão indisponível ("+ex.getClass().getSimpleName()+"). Aguardando recuperação automática.");
     }
     private static boolean verifiedShell(Manager m)throws Exception{
@@ -247,25 +279,26 @@ final class LocalAdbBridge {
         if(connected){validateRequested=false;HEALTH.healthy();AdbWifiRecovery.transportHealthy();status="Conectado";DiagnosticMonitor.backendResult(c,"Transporte ADB",true,"transporte autenticado");provisionRecovery(c,m);startOffline(c,m);}
     }
     private static void startOffline(Context c,Manager m){
-        OfflineShell.ensure(c,fixed->command(m,fixed,3500).contains("\n__BRIDGE_RC_0\n"));
-    }
-    private static void parkIfHealthy(Context c){
-        // Do not disconnect a healthy transport. Some OEMs kill the detached agent
-        // on ADB disconnect; preserving the session avoids artificial outages.
+        boolean failedLaunch=OfflineShell.ensure(c,fixed->command(m,fixed,3500).contains("\n__BRIDGE_RC_0\n"));
+        if(failedLaunch && BridgeRecovery420.recheck(enabled(c),pairing!=null,OfflineShell.ready(),connected)){
+            requestValidation();
+            lastCheck=SystemClock.elapsedRealtime();
+            DiagnosticMonitor.critical(c,"Agente sem resposta após tentativa. Verificando sessão ADB.");
+        }
     }
     private static void ensure(Context c)throws Exception{
         if(!enabled(c) || pairing!=null){connected=false;return;}
         boolean local=OfflineShell.confirm(c);
         if(local){HEALTH.healthy();AdbWifiRecovery.transportHealthy();}
         if(!AdbDemandPolicy.needsTransport(local,AdbWifiRecovery.pendingProvision(c),false)){
-            parkIfHealthy(c);return;
+            return;
         }
         // Local-agent loss alone does not invalidate an authenticated transport.
         try{ensureTransport(c);}catch(Exception ex){
             // A stale port triggers rediscovery, never a deliberate debugging OFF/ON.
             AdbWifiRecovery.transportUnavailable();
             throw ex;
-        }finally{parkIfHealthy(c);}
+        }
     }
     private static boolean isAuthorizationFailure(Throwable error){
         for(Throwable t=error;t!=null;t=t.getCause()){
@@ -309,6 +342,7 @@ final class LocalAdbBridge {
             try{m.disconnect();}catch(Exception ignored){}
             DiagnosticMonitor.critical(c,"TCP/IP indisponível; recuperação Wi-Fi");
         }
+        if(!wifiAvailable(c)){AdbWifiRecovery.transportUnavailable();status="Aguardando conexão Wi-Fi";return;}
         if(!AdbWifiRecovery.wifiDebugOn(c)){
             AdbWifiRecovery.transportUnavailable();
             boolean requested=AdbWifiRecovery.recoverIfNeeded(c);
@@ -317,7 +351,6 @@ final class LocalAdbBridge {
                 status="Depuração Wi-Fi desligada · "+AdbWifiRecovery.status(c);return;
             }
         }
-        if(!wifiAvailable(c)){AdbWifiRecovery.transportUnavailable();status="Aguardando conexão Wi-Fi";return;}
         m=get(c);
         status="Procurando ADB sem fio";
         // Android can choose a new TLS port at every boot. Try the current
@@ -332,6 +365,10 @@ final class LocalAdbBridge {
                 prefs(c).edit().putInt(PORT,current).putString(HOST,saved).apply();
             }
         }
+        if(current<=0 && old>0 && !m.isConnected()){
+            try{tryEndpoint(m,"127.0.0.1",old);}
+            catch(Exception ex){android.util.Log.w(TAG,"Porta anterior indisponível. Usando descoberta local.");}
+        }
         if(!m.isConnected()){
             java.net.InetSocketAddress discovered=discover(c);
             if(discovered!=null){
@@ -343,7 +380,7 @@ final class LocalAdbBridge {
         }
         if(!m.isConnected()&&old>0&&old!=current){
             DiagnosticMonitor.critical(c,"mDNS sem conexão; tentativa na porta ADB anteriormente autenticada");
-            tryEndpoint(m,"127.0.0.1",old);
+            if(current>0)tryEndpoint(m,"127.0.0.1",old);
             if(!m.isConnected()&&!"127.0.0.1".equals(saved))tryEndpoint(m,saved,old);
         }
         if(!m.isConnected())DiagnosticMonitor.critical(c,"Sem porta ADB local confirmada após descoberta");
@@ -475,7 +512,7 @@ final class LocalAdbBridge {
                     out.flush();return readUntil(stream,"(?:^|\\n)Success\\n",120_000L).contains("\nSuccess\n");
                 }catch(Exception ex){operationFailure("Instalação ADB sem confirmação");throw ex;}
             }catch(Exception ex){if(!transportReady() && pairing==null)connectionFailure(ex);throw ex;}
-            finally{parkIfHealthy(c);}
+            
         },180_000L);
     }
     /** A software RSA identity is required by TLS; encrypted at rest using AndroidKeyStore AES. */

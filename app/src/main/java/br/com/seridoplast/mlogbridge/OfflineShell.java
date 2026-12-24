@@ -16,7 +16,7 @@ final class OfflineShell {
     private static final AtomicBoolean probing=new AtomicBoolean();
     private static final Object RPC=new Object();
     private static volatile boolean ready;
-    private static int missedProbes;
+    private static volatile int missedProbes;
     private static volatile Context app;
     private static final AgentRecoveryPolicy RESTART=new AgentRecoveryPolicy();
     private static volatile long lastProbe=-1;
@@ -24,10 +24,11 @@ final class OfflineShell {
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences(ScanCoordinator.PREFS,Context.MODE_PRIVATE);}
     static long retryDelay(){return RESTART.delay();}
     static boolean ready(){Context c=app;return ready && c!=null && LocalAdbBridge.enabled(c);}
+    static void verifyNow(Context c){lastProbe=-1;tick(c);}
     static void tick(Context c){
         app=c.getApplicationContext();
         if(!LocalAdbBridge.enabled(app)){ready=false;return;}
-        long now=SystemClock.elapsedRealtime();if(lastProbe>=0 && now-lastProbe<4000)return;
+        long now=SystemClock.elapsedRealtime();if(lastProbe>=0 && now-lastProbe<BridgeRecovery420.probeInterval(missedProbes))return;
         if(!probing.compareAndSet(false,true))return;
         WATCH.execute(()->{try{synchronized(RPC){if(LocalAdbBridge.enabled(app))probe(app);else ready=false;}}finally{lastProbe=SystemClock.elapsedRealtime();probing.set(false);}});
     }
@@ -58,32 +59,36 @@ final class OfflineShell {
     }
     interface Launcher{boolean launch(String fixed)throws Exception;}
     /** Called only after UID 2000 has been verified over authorized ADB. */
-    static void ensure(Context c,Launcher launcher){
-        app=c.getApplicationContext();if(!LocalAdbBridge.enabled(app)||ready())return;
+    // True only if a launch was actually attempted and left the agent unavailable.
+    static boolean ensure(Context c,Launcher launcher){
+        app=c.getApplicationContext();if(!LocalAdbBridge.enabled(app)||ready())return false;
         synchronized(RPC){
-            if(!LocalAdbBridge.enabled(app)||probe(app))return;
-            long now=SystemClock.elapsedRealtime();if(!RESTART.mayLaunch(now))return;RESTART.launched(now);
+            if(!LocalAdbBridge.enabled(app)||probe(app))return false;
+            long now=SystemClock.elapsedRealtime();if(!RESTART.mayLaunch(now))return false;RESTART.launched(now);
             DiagnosticMonitor.critical(c,"Tentativa de inicialização do agente local");
+            boolean attempted=false;
             try{
                 SharedPreferences p=prefs(app);int port=p.getInt(PORT,0);String secret=p.getString(KEY,"");
                 if(port<30000||port>55000||!secret.matches("[0-9a-f]{64}")){
                     port=30000+new SecureRandom().nextInt(25001);secret=OfflineShellProtocol.hex(OfflineShellProtocol.nonce());
-                    if(!p.edit().putInt(PORT,port).putString(KEY,secret).commit())return;
+                    if(!p.edit().putInt(PORT,port).putString(KEY,secret).commit())return false;
                 }
                 String apk=app.getApplicationInfo().sourceDir;
-                if(apk==null||!apk.startsWith("/data/app/")||!apk.matches("[A-Za-z0-9_./=+~-]+\\.apk"))return;
+                if(apk==null||!apk.startsWith("/data/app/")||!apk.matches("[A-Za-z0-9_./=+~-]+\\.apk"))return false;
                 // Key is passed on stdin (not the agent's argv). Redirect output and detach
                 // from the ADB shell session so loss of the transport need not kill the agent.
                 String fixed="printf '%s\\n' '"+secret+"' | CLASSPATH='"+apk+"' /system/bin/setsid /system/bin/nohup /system/bin/app_process /system/bin br.com.seridoplast.mlogbridge.OfflineShellAgent "+port+" >/dev/null 2>&1 &";
                 // Existing command() appends a semicolon; terminate with a harmless command.
+                attempted=true;
                 boolean launched=launcher.launch(fixed+" true");
                 if(!launched)DiagnosticMonitor.critical(c,"Comando de inicialização sem confirmação");
                 for(int i=0;i<8 && LocalAdbBridge.enabled(app);i++){
-                    if(probe(app))return;Thread.sleep(150L);
+                    if(probe(app))return false;Thread.sleep(150L);
                 }
                 android.util.Log.w("BridgeOffline","Serviço local ainda não confirmado; ADB permanece disponível.");
                 DiagnosticMonitor.critical(c,"Agente ainda não confirmado após inicialização");
             }catch(Exception ex){if(ex instanceof InterruptedException)Thread.currentThread().interrupt();android.util.Log.w("BridgeOffline","Inicialização local não confirmada: "+ex.getClass().getSimpleName());DiagnosticMonitor.critical(c,"Falha ao inicializar agente: "+ex.getClass().getSimpleName());}
+            return attempted;
         }
     }
     static boolean execute(String request)throws Exception{

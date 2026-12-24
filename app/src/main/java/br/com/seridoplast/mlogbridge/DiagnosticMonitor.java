@@ -172,6 +172,7 @@ final class DiagnosticMonitor {
         int battery=-1;try{BatteryManager bm=c.getSystemService(BatteryManager.class);if(bm!=null)battery=bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);}catch(RuntimeException ignored){}
         if((manual||automatic)&&SystemClock.elapsedRealtime()-lastMemory>=30_000L){lastMemory=SystemClock.elapsedRealtime();try{pss=Debug.getPss();}catch(RuntimeException ignored){pss=-1;}}
         String state="ADB="+LocalAdbBridge.status()+" | local="+OfflineShell.ready()+" | transporte="+LocalAdbBridge.transportReady()
+            +" | validando ADB="+LocalAdbBridge.validating()+" | híbrido="+LocalAdbBridge.tcpMode(c)+" | uptime_s="+(SystemClock.elapsedRealtime()/1000L)
             +" | depuração="+debugging+" | recuperação="+AdbWifiRecovery.status(c)+" | Zebra="+ZebraPassiveMode.enabled(c)
             +" | Central="+OrderNotesClient.connectionStatus(c)+" | heartbeat="+centralResult+" | RTT="+centralRtt+"ms | último sucesso="+(centralSuccess<0?-1:SystemClock.elapsedRealtime()-centralSuccess)+"ms"
             +" | MLOG em primeiro plano="+MlogFocusAccessibilityService.mlogForeground()+" | "+wifiData+" | bateria="+battery+"%"+((manual||automatic)?" | memória PSS="+pss+" KiB":"");
