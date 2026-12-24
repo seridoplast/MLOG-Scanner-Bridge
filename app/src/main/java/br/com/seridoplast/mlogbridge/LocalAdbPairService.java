@@ -32,6 +32,8 @@ public final class LocalAdbPairService extends Service {
     private final Handler main=new Handler(Looper.getMainLooper());
     private NotificationManager nm;
     private AdbMdns mdns;
+    private static volatile boolean searching;
+    static boolean searching(){return searching;}
     private InetSocketAddress endpoint;
     private String session;
     private long started;
@@ -80,6 +82,7 @@ public final class LocalAdbPairService extends Service {
             else startForeground(SEARCH_ID,n);
             nm.cancel(RESULT_ID); nm.cancel(INPUT_ID);
             if(LocalAdbBridge.pairing()){finish("Já existe um pareamento em andamento.");return;}
+            searching=true;
             final String current=session;
             mdns=new AdbMdns(this,AdbMdns.SERVICE_TYPE_TLS_PAIRING,(address,port)->main.post(()->{
                 if(!current.equals(session)||submitting)return;
@@ -120,15 +123,16 @@ public final class LocalAdbPairService extends Service {
         nm.notify(SEARCH_ID,searchNotification("Autenticando com o Android (até 25 segundos).",false));
         final String current=session;
         main.postDelayed(expiry,Math.max(1000L,TOTAL_MS-(SystemClock.elapsedRealtime()-started)));
+        searching=false;
         LocalAdbBridge.pair(this,input.host,input.port,input.code,(ok,message)->main.post(()->{if(current.equals(session))finish(ok?null:message);}));
     }
     private void stopDiscovery() { if(mdns!=null){try{mdns.stop();}catch(RuntimeException ignored){}mdns=null;} }
     private void finish(String message) {
-        session=null; endpoint=null; main.removeCallbacks(expiry); stopDiscovery();
+        searching=false; session=null; endpoint=null; main.removeCallbacks(expiry); stopDiscovery();
         if(nm!=null){nm.cancel(INPUT_ID);stopForeground(STOP_FOREGROUND_REMOVE);nm.cancel(SEARCH_ID);
             if(message!=null)nm.notify(RESULT_ID,base(SEARCH_CHANNEL,"MLOG Bridge · ADB local",message).setAutoCancel(true).setTimeoutAfter(90000L).build());}
         stopSelf();
     }
     @Override public void onTimeout(int startId) { finish("Tempo de pareamento esgotado."); }
-    @Override public void onDestroy() { session=null; main.removeCallbacksAndMessages(null); stopDiscovery(); if(nm!=null){nm.cancel(INPUT_ID);nm.cancel(SEARCH_ID);}super.onDestroy(); }
+    @Override public void onDestroy() { searching=false; session=null; main.removeCallbacksAndMessages(null); stopDiscovery(); if(nm!=null){nm.cancel(INPUT_ID);nm.cancel(SEARCH_ID);}super.onDestroy(); }
 }

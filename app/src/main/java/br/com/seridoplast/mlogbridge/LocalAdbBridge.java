@@ -8,11 +8,9 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import io.github.muntashirakon.adb.AbsAdbConnectionManager;
 import io.github.muntashirakon.adb.AdbStream;
-import io.github.muntashirakon.adb.android.AdbMdns;
 import java.io.*;
 import java.math.BigInteger;
 import java.net.InetAddress;
-import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.security.cert.Certificate;
@@ -33,6 +31,11 @@ final class LocalAdbBridge {
     static final String PREF="local_adb_enabled_v3619";
     private static final String TCP_MODE="local_adb_tcp_mode_v412";
     private static final String PORT="local_adb_port_v3619";
+    private static final String BOOT="adb_endpoint_boot_421";
+    private static int boot(Context c){
+        try{return android.provider.Settings.Global.getInt(c.getContentResolver(),android.provider.Settings.Global.BOOT_COUNT,-1);}
+        catch(RuntimeException ex){return -1;}
+    }
     private static final String HOST="local_adb_host_v3620";
     private static final String TAG="BridgeLocalADB";
     private static final Object PAIR_LOCK=new Object();
@@ -99,7 +102,7 @@ final class LocalAdbBridge {
         validating()?"Verificando resposta do ADB":(transportReady()?"ADB conectado · serviço offline ainda não confirmado":status);}
     static void tick(Context context){
         Context c=context.getApplicationContext();
-        if(!enabled(c) || pairing!=null)return;
+        if(!enabled(c) || pairing())return;
         monitor(c);
         OfflineShell.tick(c);
         AdbNetworkWatch.start(c);
@@ -204,7 +207,7 @@ final class LocalAdbBridge {
         volatile ScheduledFuture<?> watchdog;
         PairAttempt(PairCallback cb){this.cb=cb;}
     }
-    static boolean pairing(){return pairing!=null;}
+    static boolean pairing(){return pairing!=null || LocalAdbPairService.searching();}
     private static void finishPair(PairAttempt attempt,boolean ok,String message){
         synchronized(PAIR_LOCK){
             if(pairing!=attempt)return;
@@ -217,7 +220,7 @@ final class LocalAdbBridge {
     }
     static void pair(Context context,String host,int port,String code,PairCallback cb){
         Context c=context.getApplicationContext();
-        if(AccessibilityDirectMode.enabled(c)){cb.done(false,"Volte ao modo Agente local antes de parear.");return;}
+        if(ZebraPassiveMode.enabled(c)||AccessibilityDirectMode.enabled(c)){cb.done(false,"Volte ao modo Agente local antes de parear.");return;}
         if(Build.VERSION.SDK_INT<30 || port<1 || port>65535 || code==null || !code.matches("[0-9]{6}")){cb.done(false,"Informe a porta de pareamento e o código de seis dígitos.");return;}
         final PairAttempt attempt=new PairAttempt(cb);
         synchronized(PAIR_LOCK){
@@ -248,7 +251,7 @@ final class LocalAdbBridge {
                     android.util.Log.i(TAG,"Pareamento concluído; iniciando descoberta de conexão");
                     lastCheck=0;finishPair(attempt,true,"Pareado; procurando porta de conexão");
                 }
-                try{ensure(c);}catch(Exception | LinkageError ex){connectionFailure(ex);}finally{if(enabled(c) && pairing==null)AdbConnectionNotice.update(c,HEALTH,ready());}
+                HEALTH.wake();retry(c);
             }catch(Exception | LinkageError ex){
                 // Never log the pairing code, credentials or arbitrary exception messages.
                 android.util.Log.w(TAG,"Pareamento falhou: "+ex.getClass().getSimpleName()+"; causa="+(ex.getCause()==null?"-":ex.getCause().getClass().getSimpleName()));
@@ -261,10 +264,14 @@ final class LocalAdbBridge {
         if(port<1 || port>65535)throw new IOException("Porta inválida");
         LocalAdbPairTransport.localAddress(host);
         if(!enabled(c))throw new IOException("Pareie o ADB primeiro");
-        prefs(c).edit().putInt(PORT,port).putString(HOST,host).apply();retry(c);
+        prefs(c).edit().putInt(PORT,port).putString(HOST,host).putInt(BOOT,boot(c)).apply();retry(c);
     }
     private static void connectionFailure(Throwable ex){
         android.util.Log.w(TAG,"Conexão falhou: "+ex.getClass().getSimpleName());
+        if(ex instanceof IOException && ("Identidade local ausente".equals(ex.getMessage()) ||
+            "Chave de proteção indisponível".equals(ex.getMessage()))){
+            failed("Identidade ADB indisponível · confira o pareamento");return;
+        }
         if(isAuthorizationFailure(ex)){failed("Verifique a autorização do ADB no coletor");return;}
         failed("Pareado; conexão indisponível ("+ex.getClass().getSimpleName()+"). Aguardando recuperação automática.");
     }
@@ -287,6 +294,7 @@ final class LocalAdbBridge {
         }
     }
     private static void ensure(Context c)throws Exception{
+        if(LocalAdbPairService.searching())return;
         if(!enabled(c) || pairing!=null){connected=false;return;}
         boolean local=OfflineShell.confirm(c);
         if(local){HEALTH.healthy();AdbWifiRecovery.transportHealthy();}
@@ -295,7 +303,7 @@ final class LocalAdbBridge {
         }
         // Local-agent loss alone does not invalidate an authenticated transport.
         try{ensureTransport(c);}catch(Exception ex){
-            // A stale port triggers rediscovery, never a deliberate debugging OFF/ON.
+            // Authentication and unexpected failures must not trigger a radio reset.
             AdbWifiRecovery.transportUnavailable();
             throw ex;
         }
@@ -311,6 +319,7 @@ final class LocalAdbBridge {
     }
     // Only call on IO: service bootstrap, explicit provisioning, or verified APK install.
     private static void ensureTransport(Context c)throws Exception{
+        if(LocalAdbPairService.searching())return;
         if(!enabled(c) || pairing!=null){connected=false;return;}
         try{AdbWifiRecovery.migrateLegacy(c);}catch(RuntimeException ex){android.util.Log.w(TAG,"Cadastro Wi-Fi indisponível");}
         Manager m=manager;
@@ -342,6 +351,7 @@ final class LocalAdbBridge {
             try{m.disconnect();}catch(Exception ignored){}
             DiagnosticMonitor.critical(c,"TCP/IP indisponível; recuperação Wi-Fi");
         }
+        if(pairing()||!enabled(c))return;
         if(!wifiAvailable(c)){AdbWifiRecovery.transportUnavailable();status="Aguardando conexão Wi-Fi";return;}
         if(!AdbWifiRecovery.wifiDebugOn(c)){
             AdbWifiRecovery.transportUnavailable();
@@ -353,41 +363,44 @@ final class LocalAdbBridge {
         }
         m=get(c);
         status="Procurando ADB sem fio";
-        // Android can choose a new TLS port at every boot. Try the current
-        // system property if readable by this app; no additional grant or port scan.
-        int current=readTlsPort();
+        int generation=boot(c);
         int old=prefs(c).getInt(PORT,0);
         String saved=prefs(c).getString(HOST,"127.0.0.1");
-        if(current>0){
-            if(tryEndpoint(m,"127.0.0.1",current)){
-                prefs(c).edit().putInt(PORT,current).putString(HOST,"127.0.0.1").apply();
-            }else if(!"127.0.0.1".equals(saved) && tryEndpoint(m,saved,current)){
-                prefs(c).edit().putInt(PORT,current).putString(HOST,saved).apply();
+        boolean cached=Connection421.reusable(generation,prefs(c).getInt(BOOT,-1),old);
+        if(cached && !pairing()){
+            if(tryEndpoint(m,"127.0.0.1",old) ||
+                (!"127.0.0.1".equals(saved) && tryEndpoint(m,saved,old))){
+                if(!verifiedShell(m))throw new IOException("ADB não autorizado");
+                markConnected(c,m);return;
             }
         }
-        if(current<=0 && old>0 && !m.isConnected()){
-            try{tryEndpoint(m,"127.0.0.1",old);}
-            catch(Exception ex){android.util.Log.w(TAG,"Porta anterior indisponível. Usando descoberta local.");}
-        }
-        if(!m.isConnected()){
-            java.net.InetSocketAddress discovered=discover(c);
-            if(discovered!=null){
-                String host=discovered.getAddress().getHostAddress();
-                DiagnosticMonitor.critical(c,"Porta ADB descoberta pelo mDNS");
-                if(tryEndpoint(m,host,discovered.getPort()))
-                    prefs(c).edit().putInt(PORT,discovered.getPort()).putString(HOST,host).apply();
+        if(!enabled(c)||pairing())return;
+        DiagnosticMonitor.critical(c,cached?"Porta salva indisponível · redescobrindo":"Descoberta da porta ADB deste boot");
+        java.net.InetSocketAddress found=new LocalDiscovery421(c).find(c,HEALTH.discoveryTimeout());
+        if(!enabled(c)||pairing())return;
+        if(found!=null){
+            String host=found.getAddress().getHostAddress();
+            int port=found.getPort();
+            if(tryEndpoint(m,host,port) || (!"127.0.0.1".equals(host) && tryEndpoint(m,"127.0.0.1",port))){
+                if(!verifiedShell(m))throw new IOException("ADB não autorizado");
+                prefs(c).edit().putInt(PORT,port).putString(HOST,host).putInt(BOOT,generation).apply();
+                DiagnosticMonitor.critical(c,"mDNS local · sessão ADB confirmada");
+                markConnected(c,m);return;
             }
         }
-        if(!m.isConnected()&&old>0&&old!=current){
-            DiagnosticMonitor.critical(c,"mDNS sem conexão; tentativa na porta ADB anteriormente autenticada");
-            if(current>0)tryEndpoint(m,"127.0.0.1",old);
-            if(!m.isConnected()&&!"127.0.0.1".equals(saved))tryEndpoint(m,saved,old);
-        }
-        if(!m.isConnected())DiagnosticMonitor.critical(c,"Sem porta ADB local confirmada após descoberta");
-        if(!m.isConnected())throw new IOException("Transporte ADB indisponível");
-        if(!verifiedShell(m))throw new IOException("ADB não autorizado");
-        android.util.Log.i(TAG,"Transporte ADB local autenticado; inicializando agente quando necessário.");
-        markConnected(c,m);
+        status=found==null?"Aguardando anúncio ADB local":"Porta anunciada indisponível";
+        android.util.Log.w(TAG,status);
+        DiagnosticMonitor.critical(c,status);
+        if(Connection421.mayRecover(enabled(c),pairing(),OfflineShell.ready(),transportReady(),
+                                   wifiAvailable(c)&&AdbWifiRecovery.wifiDebugOn(c))){
+            // Existing opt-in policy checks grant, enrolled network, repeated failures and cooldown.
+            if(AdbWifiRecovery.staleTransportFailed(c)){
+                status="Depuração reiniciada · procurando nova porta";
+                DiagnosticMonitor.critical(c,status);
+                prefs(c).edit().remove(BOOT).apply();
+                HEALTH.wake();
+            }
+        }else AdbWifiRecovery.transportUnavailable();
     }
     private static boolean tryEndpoint(Manager m,String host,int port)throws Exception{
         if(port<1||port>65535)return false;
@@ -397,17 +410,6 @@ final class LocalAdbBridge {
             if(m.isConnected())return true;
         }catch(Exception ex){if(isAuthorizationFailure(ex))throw ex;}
         m.disconnect();return false;
-    }
-    private static int readTlsPort(){
-        Process process=null;
-        try{
-            process=new ProcessBuilder("/system/bin/getprop","service.adb.tls.port").redirectErrorStream(true).start();
-            if(!process.waitFor(500L,TimeUnit.MILLISECONDS))return -1;
-            try(BufferedReader r=new BufferedReader(new InputStreamReader(process.getInputStream(),StandardCharsets.UTF_8))){
-                return AdbRecoveryPolicy.parseTlsPort(r.readLine());
-            }
-        }catch(Exception ex){if(ex instanceof InterruptedException)Thread.currentThread().interrupt();return -1;}
-        finally{if(process!=null)process.destroy();}
     }
     private static boolean wifiAvailable(Context c){
         try{
@@ -419,13 +421,6 @@ final class LocalAdbBridge {
             }
             return false;
         }catch(RuntimeException ex){return true;}
-    }
-    private static java.net.InetSocketAddress discover(Context c)throws Exception{
-        CountDownLatch latch=new CountDownLatch(1);java.util.concurrent.atomic.AtomicReference<java.net.InetSocketAddress> endpoint=new java.util.concurrent.atomic.AtomicReference<>();
-        AdbMdns mdns=new AdbMdns(c,AdbMdns.SERVICE_TYPE_TLS_CONNECT,(address,p)->{
-            try{if(address instanceof java.net.Inet4Address && p>0 && p<=65535 && (address.isLoopbackAddress() || NetworkInterface.getByInetAddress(address)!=null)){endpoint.compareAndSet(null,new java.net.InetSocketAddress(address,p));latch.countDown();}}catch(Exception ignored){}
-        });
-        try{mdns.start();latch.await(HEALTH.discoveryTimeout(),TimeUnit.MILLISECONDS);return endpoint.get();}finally{mdns.stop();}
     }
     private static void failed(String message){if(connected)HEALTH.lost(SystemClock.elapsedRealtime());connected=false;validateRequested=false;if(pairing==null)status=message;try{if(manager!=null)manager.disconnect();}catch(Exception ignored){}}
     private static Manager get(Context c)throws Exception{if(manager==null)manager=new Manager(c);return manager;}
@@ -495,7 +490,7 @@ final class LocalAdbBridge {
         long size=apk.length();if(size<51200 || size>120L*1024*1024)return false;
         return submit(()->{
             try{
-                if(!enabled(c)||pairing!=null||(fleet&&!BridgeIdleInstallWorker.isCollectorIdle(c)))return false;
+                if(!enabled(c)||pairing()||(fleet&&!BridgeIdleInstallWorker.isCollectorIdle(c)))return false;
                 boolean debugWasOn=AdbWifiRecovery.wifiDebugOn(c);
                 if(connected)validateRequested=true;
                 ensureTransport(c);
@@ -521,13 +516,15 @@ final class LocalAdbBridge {
         Manager(Context c)throws Exception{
             setApi(Build.VERSION.SDK_INT);setTimeout(5,TimeUnit.SECONDS);setThrowOnUnauthorised(true);
             KeyStore ks=KeyStore.getInstance("AndroidKeyStore");ks.load(null);
+            android.util.AtomicFile file=new android.util.AtomicFile(new File(c.getNoBackupFilesDir(),"adb_identity_v3619.bin"));
+            boolean existing=file.getBaseFile().exists() || new File(file.getBaseFile().getPath()+".bak").exists();
             if(!ks.containsAlias(KEY)){
+                if(existing)throw new IOException("Chave de proteção indisponível");
                 KeyGenerator gen=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
                 gen.init(new KeyGenParameterSpec.Builder(KEY,KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build());gen.generateKey();
             }
             SecretKey wrapping=(SecretKey)ks.getKey(KEY,null);
-            android.util.AtomicFile file=new android.util.AtomicFile(new File(c.getNoBackupFilesDir(),"adb_identity_v3619.bin"));
-            if(file.getBaseFile().exists()){
+            if(existing){
                 byte[] blob=file.readFully();if(blob.length<29 || blob.length>16384)throw new IOException("Identidade ADB inválida");
                 Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.DECRYPT_MODE,wrapping,new GCMParameterSpec(128,blob,0,12));
                 try(DataInputStream in=new DataInputStream(new ByteArrayInputStream(cipher.doFinal(blob,12,blob.length-12)))){
@@ -535,6 +532,8 @@ final class LocalAdbBridge {
                     key=KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(k));cert=CertificateFactory.getInstance("X.509").generateCertificate(in);
                 }
             }else{
+                if(pairing==null && (prefs(c).getBoolean("adb_identity_confirmed_421",false) || !tcpMode(c) || prefs(c).contains(PORT)))
+                    throw new IOException("Identidade local ausente");
                 KeyPairGenerator gen=KeyPairGenerator.getInstance("RSA");gen.initialize(2048);KeyPair pair=gen.generateKeyPair();key=pair.getPrivate();
                 X500Name name=new X500Name("CN=MLOG Bridge local");long now=System.currentTimeMillis();
                 cert=new JcaX509CertificateConverter().getCertificate(new JcaX509v3CertificateBuilder(name,new BigInteger(120,new SecureRandom()).add(BigInteger.ONE),new Date(now-86400000L),new Date(now+10L*365*86400000L),name,pair.getPublic()).build(new JcaContentSignerBuilder("SHA256withRSA").build(key)));
@@ -542,6 +541,7 @@ final class LocalAdbBridge {
                 Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,wrapping);byte[] encrypted=cipher.doFinal(bytes.toByteArray());
                 FileOutputStream out=file.startWrite();try{out.write(cipher.getIV());out.write(encrypted);file.finishWrite(out);}catch(Exception ex){file.failWrite(out);throw ex;}
             }
+            prefs(c).edit().putBoolean("adb_identity_confirmed_421",true).apply();
         }
         @Override protected PrivateKey getPrivateKey(){return key;}
         @Override protected Certificate getCertificate(){return cert;}

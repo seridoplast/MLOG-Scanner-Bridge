@@ -655,7 +655,7 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("Ativar",(d,w)->{LocalAdbBridge.selectTcpMode(this,true);displayPage();})
                 .setNegativeButton("Cancelar",null).show();
         });
-        button(adb,"Parear Wi-Fi",false,()->LocalAdbPairReceiver.showPairing(this));
+        button(adb,"Parear · Depuração Wi-Fi",false,()->LocalAdbPairReceiver.showPairing(this));
         button(adb,"Verificar conexão",false,()->{
             if(!LocalAdbBridge.enabled(this)){toast("Ative ou pareie o ADB primeiro.");return;}
             LocalAdbBridge.verifyNow(this);toast("Verificando o agente local…");
@@ -764,6 +764,12 @@ public final class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] results){
         super.onRequestPermissionsResult(requestCode,permissions,results);
+        if(requestCode==3619){
+            if(results.length>0 && results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED)
+                handler.post(()->{if(!isFinishing()&&!isDestroyed())LocalAdbPairReceiver.showPairing(this);});
+            else toast("O pareamento usa a notificação para receber o código.");
+            return;
+        }
         if(requestCode==3621){
             if(checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)==android.content.pm.PackageManager.PERMISSION_GRANTED)
                 handler.post(()->{if(isActiveAppScreen())authorizeRecoveryNetwork();});
