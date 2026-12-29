@@ -102,6 +102,7 @@ final class LocalAdbBridge {
         validating()?"Verificando resposta do ADB":(transportReady()?"ADB conectado · serviço offline ainda não confirmado":status);}
     static void tick(Context context){
         Context c=context.getApplicationContext();
+        DiagnosticMonitor.start(c);
         if(!enabled(c) || pairing())return;
         monitor(c);
         OfflineShell.tick(c);
@@ -123,7 +124,7 @@ final class LocalAdbBridge {
         if(!checking.compareAndSet(false,true))return;
         recoveryUrgent.set(false);lastCheck=now;
         IO.execute(()->{
-            try{ensure(c);}catch(Exception | LinkageError ex){if(pairing==null){connectionFailure(ex);DiagnosticMonitor.backendResult(c,"Transporte ADB",false,"falha "+ex.getClass().getSimpleName());}}
+            try{ensure(c);}catch(Exception | LinkageError ex){if(pairing==null){connectionFailure(c,ex);DiagnosticMonitor.backendResult(c,"Transporte ADB",false,"falha "+ex.getClass().getSimpleName());}}
             finally{
                 try{if(enabled(c) && pairing==null){
                     if(!ready()){HEALTH.lost(SystemClock.elapsedRealtime());HEALTH.retryFailed();lastCheck=SystemClock.elapsedRealtime();}
@@ -172,7 +173,7 @@ final class LocalAdbBridge {
         long now=SystemClock.elapsedRealtime();
         if(available && now-lastNetworkWake>=10_000L){lastNetworkWake=now;wakeIfUnavailable(c);}else tick(c);
     }
-    static boolean tcpMode(Context c){return prefs(c).getBoolean(TCP_MODE,false);}
+    static boolean tcpMode(Context c){return true;}
     static void selectTcpMode(Context c,boolean on){
         SharedPreferences.Editor e=prefs(c).edit().putBoolean(TCP_MODE,on);
         if(on)e.putBoolean(PREF,true);
@@ -266,13 +267,14 @@ final class LocalAdbBridge {
         if(!enabled(c))throw new IOException("Pareie o ADB primeiro");
         prefs(c).edit().putInt(PORT,port).putString(HOST,host).putInt(BOOT,boot(c)).apply();retry(c);
     }
-    private static void connectionFailure(Throwable ex){
+    private static void connectionFailure(Context c,Throwable ex){
         android.util.Log.w(TAG,"Conexão falhou: "+ex.getClass().getSimpleName());
         if(ex instanceof IOException && ("Identidade local ausente".equals(ex.getMessage()) ||
             "Chave de proteção indisponível".equals(ex.getMessage()))){
+            DiagnosticMonitor.authorizationFailure(c,"Identidade ADB indisponível");
             failed("Identidade ADB indisponível · confira o pareamento");return;
         }
-        if(isAuthorizationFailure(ex)){failed("Verifique a autorização do ADB no coletor");return;}
+        if(isAuthorizationFailure(ex)){DiagnosticMonitor.authorizationFailure(c,"Falha de autenticação ADB");failed("Verifique a autorização do ADB no coletor");return;}
         failed("Pareado; conexão indisponível ("+ex.getClass().getSimpleName()+"). Aguardando recuperação automática.");
     }
     private static boolean verifiedShell(Manager m)throws Exception{
@@ -506,7 +508,7 @@ final class LocalAdbBridge {
                     while((n=in.read(buf))!=-1){if(Thread.currentThread().isInterrupted())throw new InterruptedException();out.write(buf,0,n);}
                     out.flush();return readUntil(stream,"(?:^|\\n)Success\\n",120_000L).contains("\nSuccess\n");
                 }catch(Exception ex){operationFailure("Instalação ADB sem confirmação");throw ex;}
-            }catch(Exception ex){if(!transportReady() && pairing==null)connectionFailure(ex);throw ex;}
+            }catch(Exception ex){if(!transportReady() && pairing==null)connectionFailure(c,ex);throw ex;}
             
         },180_000L);
     }
@@ -532,7 +534,7 @@ final class LocalAdbBridge {
                     key=KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(k));cert=CertificateFactory.getInstance("X.509").generateCertificate(in);
                 }
             }else{
-                if(pairing==null && (prefs(c).getBoolean("adb_identity_confirmed_421",false) || !tcpMode(c) || prefs(c).contains(PORT)))
+                if(pairing==null && (prefs(c).getBoolean("adb_identity_confirmed_421",false) || !prefs(c).getBoolean(TCP_MODE,false) || prefs(c).contains(PORT)))
                     throw new IOException("Identidade local ausente");
                 KeyPairGenerator gen=KeyPairGenerator.getInstance("RSA");gen.initialize(2048);KeyPair pair=gen.generateKeyPair();key=pair.getPrivate();
                 X500Name name=new X500Name("CN=MLOG Bridge local");long now=System.currentTimeMillis();

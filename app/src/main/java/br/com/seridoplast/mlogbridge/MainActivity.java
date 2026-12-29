@@ -133,7 +133,8 @@ public final class MainActivity extends Activity {
         }
     };
     private TextView diagProgress,diagAutoStatus,diagZipStatus;
-    private static final int CAPTURE_DIAGNOSTIC=40510;
+    private static final int CAPTURE_DIAGNOSTIC=40510, SAVE_DIAGNOSTIC=40511;
+    private static final java.util.concurrent.ExecutorService UI_IO=java.util.concurrent.Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"bridge-ui-file");t.setDaemon(true);return t;});
     private boolean isActiveAppScreen(){return !isFinishing() && !isDestroyed();}
     private final Runnable ticker=new Runnable(){
         @Override public void run(){
@@ -161,12 +162,13 @@ public final class MainActivity extends Activity {
             ProductivityLog.tick(MainActivity.this);
             refreshSetupWarning();
             refreshScannerStatus();
-            if(page==2 && diagProgress!=null)diagProgress.setText(DiagnosticRecordingService.progress(MainActivity.this));
-            if(page==2 && diagAutoStatus!=null)diagAutoStatus.setText(DiagnosticMonitor.status(MainActivity.this));
-            if(page==2 && diagZipStatus!=null)diagZipStatus.setText(DiagnosticArchive.status(MainActivity.this));
+            if(diagProgress!=null)diagProgress.setText(DiagnosticRecordingService.progress(MainActivity.this));
+            if(diagAutoStatus!=null)diagAutoStatus.setText(DiagnosticMonitor.status(MainActivity.this));
+            if(diagZipStatus!=null)diagZipStatus.setText(DiagnosticArchive.status(MainActivity.this));
             if(page==2 && lastStatus!=null){
                 lastStatus.setText(prefs.getString("last_status","Nenhum diagnostico ainda."));
             }
+            if(page==4)refreshRanking();
             handler.postDelayed(this,1000);
         }
     };
@@ -212,6 +214,7 @@ public final class MainActivity extends Activity {
         if(saved!=null)page=saved.getInt("page",0);
         palette(dark);
         displayPage();
+        DiagnosticMonitor.start(this);
         MlogFocusAccessibilityService svc=MlogFocusAccessibilityService.current();
         if(svc!=null)svc.refreshEventThrottle();
     }
@@ -380,6 +383,7 @@ public final class MainActivity extends Activity {
             footer.addView(tab,tlp);
         }
         root.addView(footer);
+        rankBody=null;rankStatus=null;
         diagProgress=null;diagAutoStatus=null;diagZipStatus=null;githubUpdateStatus=null;adbStatus=null;recoveryStatus=null;preview=null;lastStatus=null;barcodeFormatStatus=null;barcodeArtifactStatus=null;
         barcodeFieldsStatus=null;serviceState=null;adbSettingsStatus=null;scannerConnectionStatus=null;
         scannerConnectionTitle=null;scannerConnectionDot=null;scanHint=null;historyCount=null;
@@ -624,9 +628,68 @@ public final class MainActivity extends Activity {
         leadingIcon(adbSettingsStatus,statusOk?R.drawable.ui_check_circle:R.drawable.ui_alert_circle,
             statusOk?success:amber,16);
     }
+    private boolean advancedExpanded;
+    private LinearLayout advancedCard(LinearLayout parent){
+        LinearLayout c=card();content.removeView(c);parent.addView(c);return c;
+    }
     private void settings(){
-        title("Ajustes","");
-        LinearLayout mode=card();
+        title("Ajustes",null);
+        LinearLayout adb=card();
+        sectionHeader(adb,R.drawable.ui_terminal,"Conexão ADB");
+        subtitle(adb,ZebraPassiveMode.enabled(this)?"Zebra · leitura nativa":"Híbrido · TCP local + Wi-Fi");
+        adbStatus=label(LocalAdbBridge.status(),13,ink,true);
+        space(adb,7);adb.addView(adbStatus);
+        button(adb,"Parear · Depuração Wi-Fi",true,()->LocalAdbPairReceiver.showPairing(this));
+        button(adb,"Informar porta de conexão",false,()->{
+            EditText field=new EditText(this);field.setInputType(InputType.TYPE_CLASS_TEXT);field.setHint("IP:porta ou apenas porta");field.setPadding(dp(18),dp(14),dp(18),dp(14));
+            new AlertDialog.Builder(this).setTitle("Porta de conexão (não de pareamento)").setMessage("Use a porta da tela de Depuração sem fio.").setView(field)
+                .setPositiveButton("Conectar",(d,w)->{try{String[] ep=field.getText().toString().trim().split(":");if(ep.length>2)throw new IllegalArgumentException();LocalAdbBridge.setConnectionPort(this,ep.length==2?ep[0]:"127.0.0.1",Integer.parseInt(ep[ep.length-1]));}catch(Exception ex){toast("Verifique o endereço local, a porta e o pareamento.");}}).setNegativeButton("Cancelar",null).show();
+        });
+        if(ZebraPassiveMode.enabled(this)){
+            adb.removeAllViews();sectionHeader(adb,R.drawable.ui_scan,"Conexão");
+            subtitle(adb,"Zebra ativo · sem ADB");adbStatus=null;
+        }
+        LinearLayout observations=card();
+        LinearLayout obsHead=row();
+        
+        TextView obsTitle=label("Identificação",17,ink,true);
+        LinearLayout.LayoutParams obsTitleLp=new LinearLayout.LayoutParams(-1,-2);obsTitleLp.leftMargin=0;
+        obsHead.addView(obsTitle,obsTitleLp);observations.addView(obsHead);
+        String userNow=OrderNotesClient.mlogOperator(this);
+        String userLast=OrderNotesClient.lastMlogOperator(this);
+        subtitle(observations,!userNow.isEmpty()?"Operador MLOG: "+userNow:
+            !userLast.isEmpty()?"Último login MLOG: "+userLast:
+                "Aguardando login no MLOG");
+        button(observations,"Nome: "+OrderNotesClient.deviceName(this),false,()->{
+            final EditText name=new EditText(this);
+            name.setSingleLine(true);
+            name.setText(OrderNotesClient.deviceName(this));
+            name.setSelectAllOnFocus(true);
+            name.setPadding(dp(16),dp(12),dp(16),dp(12));
+            new AlertDialog.Builder(this)
+                .setTitle("Nome do separador / coletor")
+                
+                .setView(name)
+                .setPositiveButton("Salvar",(dialog,which)->{
+                    if(!OrderNotesClient.setDeviceName(this,name.getText().toString())){
+                        toast("Use um nome de 1 a 60 caracteres.");return;
+                    }
+                    OrderNotesClient.heartbeat(this);
+                    displayPage();
+                }).setNegativeButton("Cancelar",null).show();
+        });
+        LinearLayout advancedHeader=card();
+        LinearLayout advanced=column();
+        TextView expand=action(advancedExpanded?"Avançado  ▴":"Avançado  ▾",false,()->{});
+        expand.setOnClickListener(v->{
+            advancedExpanded=!advancedExpanded;
+            expand.setText(advancedExpanded?"Avançado  ▴":"Avançado  ▾");
+            advanced.setVisibility(advancedExpanded?View.VISIBLE:View.GONE);
+        });
+        advancedHeader.addView(expand);
+        content.addView(advanced);
+        advanced.setVisibility(advancedExpanded?View.VISIBLE:View.GONE);
+        LinearLayout mode=advancedCard(advanced);
         LinearLayout lineHead=row();
         
         LinearLayout modeName=column();
@@ -644,82 +707,36 @@ public final class MainActivity extends Activity {
         if(!ZebraPassiveMode.enabled(this))button(mode,"Reconfigurar leitor",false,()->toast(NativeScannerController.configure(this)?
             "Leitor reconfigurado.":"Falha ao configurar o leitor."));
 
-        LinearLayout adb=card();
-        sectionHeader(adb,R.drawable.ui_terminal,"Conexão ADB");
-        adbStatus=label(LocalAdbBridge.status(),13,muted,false);space(adb,10);adb.addView(adbStatus);
-        
-        button(adb,LocalAdbBridge.tcpMode(this)?"Híbrido · TCP local + Wi-Fi":"Transporte · Wi-Fi",true,()->{
-            if(LocalAdbBridge.tcpMode(this)){LocalAdbBridge.selectTcpMode(this,false);displayPage();return;}
-            new AlertDialog.Builder(this).setTitle("Ativar modo híbrido?")
-                .setMessage("Tenta a porta 5555 se já estiver ativa e depois o ADB Wi-Fi. A porta pode ficar exposta na rede. Use apenas em rede protegida.")
-                .setPositiveButton("Ativar",(d,w)->{LocalAdbBridge.selectTcpMode(this,true);displayPage();})
-                .setNegativeButton("Cancelar",null).show();
-        });
-        button(adb,"Parear · Depuração Wi-Fi",false,()->LocalAdbPairReceiver.showPairing(this));
-        button(adb,"Verificar conexão",false,()->{
-            if(!LocalAdbBridge.enabled(this)){toast("Ative ou pareie o ADB primeiro.");return;}
+        if(!ZebraPassiveMode.enabled(this))button(mode,"Verificar conexão",false,()->{
+            if(!LocalAdbBridge.enabled(this)){toast("Pareie o ADB primeiro.");return;}
             LocalAdbBridge.verifyNow(this);toast("Verificando o agente local…");
         });
-        LinearLayout advancedAdb=column();advancedAdb.setVisibility(View.GONE);
-        button(adb,"Opções avançadas",false,()->advancedAdb.setVisibility(advancedAdb.getVisibility()==View.GONE?View.VISIBLE:View.GONE));
-        adb.addView(advancedAdb);
-        button(advancedAdb,"Informar porta de conexão",false,()->{
-            EditText field=new EditText(this);field.setInputType(InputType.TYPE_CLASS_TEXT);field.setHint("IP:porta ou apenas porta");field.setPadding(dp(18),dp(14),dp(18),dp(14));
-            new AlertDialog.Builder(this).setTitle("Porta de conexão (não de pareamento)").setMessage("Use o endereço IP e a porta da tela principal de Depuração sem fio.").setView(field)
-                .setPositiveButton("Conectar",(d,w)->{try{String[] ep=field.getText().toString().trim().split(":");if(ep.length>2)throw new IllegalArgumentException();LocalAdbBridge.setConnectionPort(this,ep.length==2?ep[0]:"127.0.0.1",Integer.parseInt(ep[ep.length-1]));}catch(Exception ex){toast("Verifique o endereço local, a porta e o pareamento.");}}).setNegativeButton("Cancelar",null).show();
-        });
-        button(advancedAdb,"Desconectar ADB",false,()->{LocalAdbBridge.disable(this);AdbWifiRecovery.clear(this);displayPage();});
-        LinearLayout recovery=card();
+        if(!ZebraPassiveMode.enabled(this))button(mode,"Desconectar ADB",false,()->new AlertDialog.Builder(this)
+            .setTitle("Desconectar ADB?").setMessage("A leitura poderá parar até parear novamente.")
+            .setPositiveButton("Desconectar",(dlg,w)->{LocalAdbBridge.disable(this);AdbWifiRecovery.clear(this);displayPage();})
+            .setNegativeButton("Cancelar",null).show());
+        LinearLayout recovery=advancedCard(advanced);
         sectionHeader(recovery,R.drawable.ui_wifi,"Recuperação automática");
         recoveryStatus=label(AdbWifiRecovery.status(this),13,muted,false);space(recovery,10);recovery.addView(recoveryStatus);
         button(recovery,"Autorizar Wi-Fi atual",true,this::authorizeRecoveryNetwork);
-        LinearLayout advancedRecovery=column();advancedRecovery.setVisibility(View.GONE);
-        button(recovery,"Opções avançadas",false,()->advancedRecovery.setVisibility(advancedRecovery.getVisibility()==View.GONE?View.VISIBLE:View.GONE));
-        recovery.addView(advancedRecovery);
-        button(advancedRecovery,"Remover redes e desativar",false,()->{AdbWifiRecovery.clear(this);displayPage();});
-        button(advancedRecovery,"Permissões do Android",false,()->startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName()))));
-        button(advancedRecovery,"Testar recuperação",false,()->{LocalAdbBridge.verifyNow(this);toast("Verificando recuperação ADB...");});
+        button(recovery,"Remover redes e desativar",false,()->{AdbWifiRecovery.clear(this);displayPage();});
+        button(recovery,"Permissões do Android",false,()->startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName()))));
+        button(recovery,"Testar recuperação",false,()->{LocalAdbBridge.verifyNow(this);toast("Verificando recuperação ADB...");});
 
-        if(ZebraPassiveMode.enabled(this)||AccessibilityDirectMode.enabled(this)){adb.setVisibility(View.GONE);recovery.setVisibility(View.GONE);}
-        LinearLayout observations=card();
-        LinearLayout obsHead=row();
-        
-        TextView obsTitle=label("Central de operações",17,ink,true);
-        LinearLayout.LayoutParams obsTitleLp=new LinearLayout.LayoutParams(-1,-2);obsTitleLp.leftMargin=0;
-        obsHead.addView(obsTitle,obsTitleLp);observations.addView(obsHead);
-        String userNow=OrderNotesClient.mlogOperator(this);
-        String userLast=OrderNotesClient.lastMlogOperator(this);
-        subtitle(observations,!userNow.isEmpty()?"Operador MLOG: "+userNow:
-            !userLast.isEmpty()?"Último login MLOG: "+userLast:
-                "Operador MLOG: aguardando login identificado");
-        button(observations,"Nome: "+OrderNotesClient.deviceName(this),false,()->{
-            final EditText name=new EditText(this);
-            name.setSingleLine(true);
-            name.setText(OrderNotesClient.deviceName(this));
-            name.setSelectAllOnFocus(true);
-            name.setPadding(dp(16),dp(12),dp(16),dp(12));
-            new AlertDialog.Builder(this)
-                .setTitle("Nome do separador / coletor")
-                .setMessage("Esse nome aparecerá no painel de acompanhamento.")
-                .setView(name)
-                .setPositiveButton("Salvar",(dialog,which)->{
-                    if(!OrderNotesClient.setDeviceName(this,name.getText().toString())){
-                        toast("Use um nome de 1 a 60 caracteres.");return;
-                    }
-                    OrderNotesClient.heartbeat(this);
-                    displayPage();
-                }).setNegativeButton("Cancelar",null).show();
-        });
+        if(ZebraPassiveMode.enabled(this)||AccessibilityDirectMode.enabled(this))recovery.setVisibility(View.GONE);
+        LinearLayout central=advancedCard(advanced);
+        sectionHeader(central,R.drawable.ui_wifi,"Central de operações");
         TextView noteConnection=label(OrderNotesClient.connectionStatus(this),12,muted,false);
         LinearLayout.LayoutParams noteLp=new LinearLayout.LayoutParams(-1,-2);
-        noteLp.topMargin=dp(12);observations.addView(noteConnection,noteLp);
-        button(observations,"Procurar painel agora",true,()->{
+        noteLp.topMargin=dp(12);central.addView(noteConnection,noteLp);
+        button(central,"Procurar painel agora",true,()->{
             noteConnection.setText("Procurando na rede local...");
             OrderNotesClient.reconnect(this,(ok,message)->{
                 if(!isFinishing()&&!isDestroyed())noteConnection.setText(message);
             });
         });
-        LinearLayout appearance=card();appearance.addView(label("Aparência",17,ink,true));
+        diagnosticAdvanced(advanced);
+        LinearLayout appearance=advancedCard(advanced);appearance.addView(label("Aparência",17,ink,true));
         LinearLayout themes=row();
         for(String[] opt:new String[][]{{"auto","Sistema"},{"dark","Escuro"},{"light","Claro"}}){
             TextView choice=action(opt[1],opt[0].equals(themeChoice),()->chooseTheme(opt[0]));
@@ -735,7 +752,7 @@ public final class MainActivity extends Activity {
             themes.addView(choice,lp);
         }
         space(appearance,12);appearance.addView(themes);
-        LinearLayout zebra=card();sectionHeader(zebra,R.drawable.ui_scan,"Modo Zebra");
+        LinearLayout zebra=advancedCard(advanced);sectionHeader(zebra,R.drawable.ui_scan,"Modo Zebra");
         button(zebra,ZebraPassiveMode.enabled(this)?"Voltar ao modo CMX":"Ativar modo Zebra",false,()->requirePassword(true,()->{
             boolean on=!ZebraPassiveMode.enabled(this);
             MlogFocusAccessibilityService active=MlogFocusAccessibilityService.current();
@@ -744,7 +761,7 @@ public final class MainActivity extends Activity {
             else {prefs.edit().putBoolean(ZebraPassiveMode.PREF,false).putBoolean(AdbScanMode.PREF,true).putBoolean(NativeScannerController.PREF,true).putBoolean(LocalAdbBridge.PREF,prefs.getBoolean("zebra_saved_adb",false)).apply();NativeScannerController.configure(this);LocalAdbBridge.retry(this);}
             MlogFocusAccessibilityService svc=MlogFocusAccessibilityService.current();if(svc!=null)svc.prepareAdb();displayPage();
         }));
-        if(ZebraPassiveMode.enabled(this))subtitle(zebra,"DataWedge: mantenha saída por teclado para o MLOG e habilite Intent Broadcast br.com.seridoplast.mlogbridge.ZEBRA_SCAN. O Bridge não injeta teclas.");
+        if(ZebraPassiveMode.enabled(this))subtitle(zebra,"DataWedge: saída por teclado + broadcast ZEBRA_SCAN.");
 
     }
     private void sectionHeader(LinearLayout dest,int drawable,String text){
@@ -759,7 +776,7 @@ public final class MainActivity extends Activity {
             requestPermissions(new String[]{android.Manifest.permission.ACCESS_FINE_LOCATION,android.Manifest.permission.ACCESS_COARSE_LOCATION},3621);return;
         }
         new AlertDialog.Builder(this).setTitle("Autorizar recuperação nesta rede")
-          .setMessage("Autorize a recuperação após reiniciar nesta rede corporativa protegida, inclusive em outros pontos de acesso da mesma rede salva. O Bridge usará a sessão ADB já pareada para conceder WRITE_SECURE_SETTINGS e localização em segundo plano ao próprio aplicativo. A localização serve somente para identificar a rede. O Android mantém o controle de confiança e pareamento.")
+          .setMessage("Permite recuperar o ADB nesta rede autorizada usando as permissões do Android e de localização.")
           .setPositiveButton("Autorizar",(dlg,w)->{toast(AdbWifiRecovery.enroll(this));displayPage();}).setNegativeButton("Cancelar",null).show();
     }
     @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] results){
@@ -776,18 +793,183 @@ public final class MainActivity extends Activity {
             else toast("Localização precisa é necessária para reconhecer o Wi-Fi autorizado.");
         }
     }
+    private static final java.util.concurrent.ExecutorService RANK_IO=java.util.concurrent.Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"bridge-ranking");t.setDaemon(true);return t;});
+    private RankingClient422.Snapshot rankSnapshot;
+    private LinearLayout rankBody;
+    private TextView rankStatus;
+    private long nextRankRefresh;
+    private boolean rankBusy,rankError,visibleActivity;
+    private String rankProblem="";
     private void statistics(){
-        title("Minha produtividade","Bipagens físicas de produto de hoje, pelo login atual.");
-        LinearLayout c=card();final int[] pageNumber={0};TextView output=label(ProductivityLog.stats(this,0),14,ink,false);output.setTextIsSelectable(true);c.addView(output);
-        button(c,"Atualizar estatísticas",false,()->output.setText(ProductivityLog.stats(this,pageNumber[0])));
-        button(c,"Próximos 100 bipes",false,()->{pageNumber[0]++;output.setText(ProductivityLog.stats(this,pageNumber[0]));});
-        button(c,"100 bipes anteriores",false,()->{pageNumber[0]=Math.max(0,pageNumber[0]-1);output.setText(ProductivityLog.stats(this,pageNumber[0]));});
+        title("Estatísticas",null);
+        LinearLayout c=card();
+        sectionHeader(c,R.drawable.ui_check_circle,"Ranking da Central");
+        rankStatus=label("Consultando…",12,muted,true);space(c,8);c.addView(rankStatus);
+        rankBody=column();space(c,8);c.addView(rankBody);
+        button(c,"Atualizar ranking",false,()->{nextRankRefresh=0;refreshRanking();});
+        renderRanking();
+        nextRankRefresh=0;refreshRanking();
+        LinearLayout own=card();sectionHeader(own,R.drawable.ui_scan,"Minhas leituras");
+        LinearLayout logs=column();logs.setVisibility(View.GONE);
+        TextView expand=action("Ver detalhes  ▾",false,()->{});
+        own.addView(expand);own.addView(logs);
+        final int[] pageNumber={0};
+        TextView output=label("",13,ink,false);output.setTextIsSelectable(true);logs.addView(output);
+        Runnable reload=()->loadLocalStats(output,pageNumber[0]);
+        expand.setOnClickListener(v->{
+            boolean show=logs.getVisibility()!=View.VISIBLE;
+            logs.setVisibility(show?View.VISIBLE:View.GONE);expand.setText(show?"Ocultar detalhes  ▴":"Ver detalhes  ▾");
+            if(show)reload.run();
+        });
+        button(logs,"Atualizar leituras",false,reload);
+        LinearLayout controls=row();space(logs,8);logs.addView(controls);
+        TextView prev=action("Anterior",false,()->{pageNumber[0]=Math.max(0,pageNumber[0]-1);reload.run();});
+        TextView next=action("Próxima",false,()->{pageNumber[0]++;reload.run();});
+        controls.addView(prev,new LinearLayout.LayoutParams(0,-2,1));
+        LinearLayout.LayoutParams nlp=new LinearLayout.LayoutParams(0,-2,1);nlp.leftMargin=dp(6);controls.addView(next,nlp);
+    }
+    private void loadLocalStats(TextView label,int p){
+        label.setText("Consultando…");
+        UI_IO.execute(()->{
+            String data=ProductivityLog.stats(getApplicationContext(),p);
+            handler.post(()->{if(!isDestroyed()&&page==4&&label.isAttachedToWindow())label.setText(data);});
+        });
+    }
+    private void refreshRanking(){
+        if(!visibleActivity||page!=4||rankBody==null||rankBusy||
+            android.os.SystemClock.elapsedRealtime()<nextRankRefresh)return;
+        rankBusy=true;
+        nextRankRefresh=android.os.SystemClock.elapsedRealtime()+30000L;
+        if(rankSnapshot==null)rankStatus.setText("Consultando…");
+        RANK_IO.execute(()->{
+            RankingClient422.Snapshot result=null;String issue="";
+            try{result=RankingClient422.fetch(getApplicationContext());}
+            catch(javax.net.ssl.SSLException | java.security.GeneralSecurityException ex){issue="Confira o certificado HTTPS em Avançado.";}
+            catch(Exception ex){issue="Central indisponível";}
+            final RankingClient422.Snapshot snapshot=result;final String error=issue;
+            handler.post(()->{
+                rankBusy=false;
+                if(isDestroyed()||isFinishing())return;
+                if(snapshot!=null)rankSnapshot=snapshot;
+                rankError=snapshot==null;rankProblem=error;
+                if(visibleActivity&&page==4&&rankBody!=null)renderRanking();
+            });
+        });
+    }
+    private String criterionLabel(String k){
+        switch(k){case "completed":return "notas concluídas";case "notes":return "notas / pedidos";case "orders":return "pedidos";case "tp":return "s/item";case "pph":return "itens/h";default:return "itens";}
+    }
+    private String rankValue(MobileRanking422.Row item,String key){
+        if(("tp".equals(key)||"pph".equals(key))&&item.intervals<=0)return "—";
+        java.text.NumberFormat f=java.text.NumberFormat.getNumberInstance(new Locale("pt","BR"));
+        f.setMaximumFractionDigits("tp".equals(key)?2:0);
+        return f.format(item.value(key));
+    }
+    private void renderRanking(){
+        if(rankBody==null||rankStatus==null)return;
+        rankBody.removeAllViews();
+        RankingClient422.Snapshot s=rankSnapshot;
+        if(s!=null){
+            try{if(!s.endpoint.equals(RankingClient422.endpoint(this)))s=null;}
+            catch(Exception ex){s=null;}
+        }
+        if(s==null){
+            LinearLayout focus=column();focus.setPadding(dp(13),dp(12),dp(13),dp(12));focus.setBackground(shape(primarySoft,0,13));
+            focus.addView(label("Seu coletor",12,primary,true));
+            focus.addView(label(OrderNotesClient.deviceName(this),16,ink,true));
+            focus.addView(label("Posição indisponível",14,muted,false));
+            addRankCollectorState(focus);
+            rankBody.addView(focus);
+            rankStatus.setTextColor(rankError?amber:muted);
+            rankStatus.setText(rankError?rankProblem:"Aguardando Central");
+            subtitle(rankBody,"O ranking aparece assim que a Central responder.");
+            return;
+        }
+        String time=new SimpleDateFormat("HH:mm",Locale.ROOT).format(new Date(s.received));
+        boolean stale=rankError||System.currentTimeMillis()-s.received>90000;
+        rankStatus.setTextColor(stale?amber:success);
+        rankStatus.setText((stale?"Desatualizado · ":"Atualizado · ")+time);
+        if(stale&&rankError)subtitle(rankBody,rankProblem);
+        String name=OrderNotesClient.deviceName(this);
+        int sep=MobileRanking422.ownIndex(s.sep,name),conf=MobileRanking422.ownIndex(s.conf,name);
+        String role=sep>=0&&conf>=0?"Ambas as funções":sep>=0?"Separação":conf>=0?"Conferência":"Fora do ranking";
+        LinearLayout focus=column();focus.setPadding(dp(13),dp(12),dp(13),dp(12));focus.setBackground(shape(primarySoft,0,13));
+        focus.addView(label("Seu coletor · "+role,12,primary,true));
+        TextView who=label(name,16,ink,true);space(focus,3);focus.addView(who);
+        if(sep>=0&&conf>=0){
+            focus.addView(label("Separação "+(sep+1)+"º · Conferência "+(conf+1)+"º",16,ink,true));
+        }else if(sep>=0||conf>=0){
+            int index=sep>=0?sep:conf;
+            MobileRanking422.Row item=(sep>=0?s.sep:s.conf).get(index);
+            focus.addView(label((index+1)+"º lugar  ·  "+rankValue(item,s.criterion)+" "+criterionLabel(s.criterion),20,primary,true));
+            focus.addView(label(item.products+" itens · "+item.completed+" notas concluídas",12,muted,false));
+        }else focus.addView(label("Sem posição nesta seleção",14,muted,false));
+        addRankCollectorState(focus);
+        rankBody.addView(focus);
+        if(!s.start.isEmpty())subtitle(rankBody,s.start.equals(s.end)?rankDate(s.start):rankDate(s.start)+" a "+rankDate(s.end));
+        if(s.showSep)rankSection(rankBody,"Separadores",s.sep,sep,s.criterion);
+        if(s.showConf)rankSection(rankBody,"Conferentes",s.conf,conf,s.criterion);
+        if(!s.showSep&&!s.showConf)subtitle(rankBody,"Rankings ocultos na Central.");
+    }
+    private void addRankCollectorState(LinearLayout focus){
+        boolean zebra=ZebraPassiveMode.enabled(this),local=OfflineShell.ready(),adb=LocalAdbBridge.transportReady();
+        TextView state=label(zebra?"Zebra · sem ADB":local?"Agente local ativo":adb?"ADB ativo · agente em espera":"Aguardando conexão",12,zebra||local||adb?success:amber,true);
+        space(focus,5);focus.addView(state);
+    }
+    private String rankDate(String raw){
+        return raw.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")?raw.substring(8)+"/"+raw.substring(5,7)+"/"+raw.substring(0,4):raw;
+    }
+    private void rankSection(LinearLayout body,String heading,List<MobileRanking422.Row> rows,int own,String criterion){
+        space(body,14);body.addView(label(heading+" · "+criterionLabel(criterion),13,ink,true));
+        if(rows.isEmpty()){subtitle(body,"Sem participantes");return;}
+        for(int i:MobileRanking422.compact(rows.size(),own)){
+            if(i>2&&i!=3)subtitle(body,"…");
+            MobileRanking422.Row item=rows.get(i);
+            boolean mine=i==own;
+            LinearLayout r=row();r.setGravity(Gravity.CENTER_VERTICAL);r.setPadding(dp(9),dp(9),dp(9),dp(9));
+            r.setBackground(shape(mine?primarySoft:surfaceAlt,mine?primary:0,10));
+            LinearLayout.LayoutParams rp=new LinearLayout.LayoutParams(-1,-2);rp.topMargin=dp(5);body.addView(r,rp);
+            int tone=i==0?0xffa77a1f:i==1?0xff7b8799:i==2?0xffb27650:muted;
+            TextView position=label((i+1)+"º",14,tone,true);position.setGravity(Gravity.CENTER);
+            r.addView(position,new LinearLayout.LayoutParams(dp(34),-2));
+            TextView n=label(item.name+(mine?" · você":""),13,ink,mine);n.setMaxLines(2);n.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams np=new LinearLayout.LayoutParams(0,-2,1);np.leftMargin=dp(5);r.addView(n,np);
+            TextView score=label(rankValue(item,criterion),14,mine?primary:ink,true);score.setGravity(Gravity.END);score.setMaxLines(1);r.addView(score);
+        }
     }
     private void diagnostic(){
-        title("Diagnóstico","Tela por até 10 minutos e monitoramento contínuo de logs.");
-        LinearLayout capture=card();capture.addView(label("Gravação de tela e logs",17,ink,true));
+        title("Diagnóstico",null);
+        LinearLayout file=card();
+        sectionHeader(file,R.drawable.ui_history,"Relatório do coletor");
+        diagAutoStatus=label(DiagnosticMonitor.status(this),13,success,true);space(file,9);file.addView(diagAutoStatus);
+        diagZipStatus=label(DiagnosticArchive.status(this),12,muted,false);space(file,6);file.addView(diagZipStatus);
+        button(file,"Salvar ZIP em pasta",true,()->prepareDiagnostic(false));
+        button(file,"Enviar ZIP para Central",false,()->prepareDiagnostic(true));
+    }
+    private void prepareDiagnostic(boolean send){
+        DiagnosticMonitor.prepareZip(this,ok->handler.post(()->{
+            if(isFinishing()||isDestroyed())return;
+            if(!ok){toast("Nenhum ZIP pronto. Encerre a gravação em Ajustes > Avançado.");return;}
+            if(send){
+                if(!OrderNotesClient.configured(this)){toast("Central não localizada. Confira Avançado.");return;}
+                DiagnosticArchive.sendNow(this);
+                toast(DiagnosticRecordingService.busy()?"Envio pendente até encerrar a gravação.":"Envio solicitado.");return;
+            }
+            Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/zip").putExtra(Intent.EXTRA_TITLE,"diagnostico-"+new SimpleDateFormat("yyyyMMdd-HHmmss",Locale.ROOT).format(new Date())+".zip");
+            try{startActivityForResult(intent,SAVE_DIAGNOSTIC);}
+            catch(android.content.ActivityNotFoundException ex){
+                File f=DiagnosticArchive.latest(this);
+                Uri uri=FileProvider.getUriForFile(this,getPackageName()+".updates",f);
+                Intent share=new Intent(Intent.ACTION_SEND).setType("application/zip").putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(Intent.createChooser(share,"Salvar ZIP"));
+            }
+        }));
+    }
+    private void diagnosticAdvanced(LinearLayout advanced){
+        LinearLayout capture=advancedCard(advanced);capture.addView(label("Gravação de tela e logs",17,ink,true));
         diagProgress=label(DiagnosticRecordingService.progress(this),14,muted,false);capture.addView(diagProgress);
-        subtitle(capture,"Vídeo: 10 min. Logs até encerrar. Não digite senhas.");
+        subtitle(capture,"Vídeo até 10 min. Logs até encerrar. Evite senhas.");
         button(capture,"Iniciar diagnóstico",true,()->{
             if(DiagnosticRecordingService.busy()){toast("Diagnóstico em andamento.");return;}
             android.media.projection.MediaProjectionManager manager=getSystemService(android.media.projection.MediaProjectionManager.class);
@@ -797,38 +979,40 @@ public final class MainActivity extends Activity {
             if(DiagnosticRecordingService.busy())startService(new Intent(this,DiagnosticRecordingService.class).setAction(DiagnosticRecordingService.STOP));
             else toast("Nenhum diagnóstico manual em andamento.");
         });
-        button(capture,"Abrir MLOG",false,this::openMlog);
-        LinearLayout auto=card();auto.addView(label("Diagnóstico automático",17,ink,true));
+        LinearLayout auto=advancedCard(advanced);auto.addView(label("Diagnóstico automático",17,ink,true));
         diagAutoStatus=label(DiagnosticMonitor.status(this),14,muted,false);auto.addView(diagAutoStatus);
         android.widget.Switch autoSwitch=new android.widget.Switch(this);
         autoSwitch.setText("Monitorar desconexões");autoSwitch.setTextColor(ink);
         autoSwitch.setChecked(DiagnosticMonitor.enabled(this));
         autoSwitch.setOnCheckedChangeListener((v,on)->DiagnosticMonitor.setEnabled(this,on));auto.addView(autoSwitch);
-        button(auto,"Encerrar monitoramento automático",false,()->{if(autoSwitch.isChecked())autoSwitch.setChecked(false);else DiagnosticMonitor.setEnabled(this,false);toast("Monitoramento automático desativado.");});
-        LinearLayout file=card();file.addView(label("Último ZIP",17,ink,true));
-        diagZipStatus=label(DiagnosticArchive.status(this),14,muted,false);file.addView(diagZipStatus);
-        button(file,"Compartilhar / salvar ZIP",false,()->{
-            File f=DiagnosticArchive.latest(this);if(!f.isFile()){toast("Ainda não existe diagnóstico salvo.");return;}
-            Uri uri=FileProvider.getUriForFile(this,getPackageName()+".updates",f);
-            Intent share=new Intent(Intent.ACTION_SEND).setType("application/zip").putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(share,"Salvar ou compartilhar diagnóstico"));
-        });
-        button(file,"Enviar à Central agora",false,()->{DiagnosticArchive.retry(this);toast("Envio solicitado.");});
-        button(file,"Endereço HTTPS (opcional)",false,()->{
+        LinearLayout config=advancedCard(advanced);
+        sectionHeader(config,R.drawable.ui_lock,"Diagnósticos · Central");
+        button(config,"Endereço HTTPS (opcional)",false,()->{
             EditText field=new EditText(this);field.setSingleLine(true);field.setHint("https://192.168.0.250:8443");field.setText(DiagnosticArchive.endpoint(this));
-            new AlertDialog.Builder(this).setTitle("Endereço HTTPS da Central").setMessage("Vazio = mesmo IP descoberto para o painel, porta 8443. Se houver duas placas de rede, use o IP HTTPS do servidor.").setView(field)
+            new AlertDialog.Builder(this).setTitle("Endereço HTTPS da Central").setMessage("Vazio: usar endereço da Central e porta 8443.").setView(field)
                 .setPositiveButton("Salvar",(d,w)->{if(!DiagnosticArchive.setEndpoint(this,field.getText().toString()))toast("Informe uma URL HTTPS com porta.");else{DiagnosticArchive.retry(this);toast("Endereço salvo.");}}).setNegativeButton("Cancelar",null).show();
         });
-        button(file,"Certificado HTTPS da Central",false,()->{
+        button(config,"Certificado HTTPS da Central",false,()->{
             EditText field=new EditText(this);field.setSingleLine(false);field.setHint("SHA-256 (64 caracteres)");field.setText(DiagnosticArchive.pin(this));
-            new AlertDialog.Builder(this).setTitle("Certificado da Central").setMessage("Copie o SHA-256 mostrado na área Diagnósticos da Central. Deixe em branco se o certificado já for confiável pelo Android.").setView(field)
+            new AlertDialog.Builder(this).setTitle("Certificado da Central").setMessage("SHA-256 exibido em Diagnósticos na Central.").setView(field)
                 .setPositiveButton("Salvar",(d,w)->{if(!DiagnosticArchive.setPin(this,field.getText().toString()))toast("SHA-256 inválido.");else{DiagnosticArchive.retry(this);toast("Certificado salvo.");}}).setNegativeButton("Cancelar",null).show();
         });
-        LinearLayout last=card();last.addView(label("Último evento",17,ink,true));
-        lastStatus=label(prefs.getString("last_status","Nenhum diagnóstico ainda."),14,muted,false);last.addView(lastStatus);
     }
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
         super.onActivityResult(requestCode,resultCode,data);
+        if(requestCode==SAVE_DIAGNOSTIC && resultCode==RESULT_OK && data!=null && data.getData()!=null){
+            final Uri uri=data.getData();
+            UI_IO.execute(()->{
+                boolean ok=false;
+                try(java.io.InputStream in=new java.io.FileInputStream(DiagnosticArchive.latest(this));
+                    java.io.OutputStream out=getContentResolver().openOutputStream(uri,"w")){
+                    if(out==null)throw new java.io.IOException("Pasta indisponível");
+                    byte[] buf=new byte[32768];int n;while((n=in.read(buf))!=-1)out.write(buf,0,n);ok=true;
+                }catch(Exception ignored){}
+                final boolean saved=ok;handler.post(()->{if(!isDestroyed())toast(saved?"ZIP salvo.":"Falha ao salvar ZIP.");});
+            });
+            return;
+        }
         if(requestCode==CAPTURE_DIAGNOSTIC&&resultCode==RESULT_OK&&data!=null){
             Intent start=new Intent(this,DiagnosticRecordingService.class).putExtra("consent",data);
             try{startForegroundService(start);toast("Diagnóstico iniciado. Abra o MLOG.");}
@@ -842,7 +1026,7 @@ public final class MainActivity extends Activity {
         }catch(Exception ignored){return "?";}
     }
     private void about(){
-        title("Versão "+installedVersionName(),"Atualizações e permissões do Bridge.");
+        title("Versão "+installedVersionName(),null);
         LinearLayout updates=card();updates.addView(label("Atualizações",17,ink,true));
         githubUpdateStatus=label(prefs.getString(BridgeUpdater.LAST_STATUS,"Aguardando verificação."),13,muted,false);
         space(updates,9);updates.addView(githubUpdateStatus);
@@ -1130,6 +1314,8 @@ public final class MainActivity extends Activity {
     private void toast(String text){Toast.makeText(this,text,Toast.LENGTH_SHORT).show();}
     @Override protected void onResume(){
         super.onResume();
+        visibleActivity=true;
+        if(page==4){nextRankRefresh=0;refreshRanking();}
         if(githubPendingInstall!=null && (Build.VERSION.SDK_INT<26 || getPackageManager().canRequestPackageInstalls())){
             File pending=githubPendingInstall; githubPendingInstall=null;
             handler.post(() -> installVerifiedApk(pending));
@@ -1160,6 +1346,7 @@ public final class MainActivity extends Activity {
         super.onDestroy();
     }
     @Override protected void onPause(){
+        visibleActivity=false;
         handler.removeCallbacks(ticker);
         if(receiving)try{unregisterReceiver(scannerTest);}catch(RuntimeException ignored){}
         receiving=false;

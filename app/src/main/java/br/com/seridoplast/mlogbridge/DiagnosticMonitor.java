@@ -24,6 +24,7 @@ final class DiagnosticMonitor {
     private static final String AUTO="diagnostic_auto_enabled_v406";
     private static final ScheduledExecutorService IO=Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"bridge-diagnostic-monitor");t.setDaemon(true);return t;});
     private static final AtomicBoolean started=new AtomicBoolean();
+    private static final IntegrityAudit422 INTEGRITY=new IntegrityAudit422();
     private static final DiagnosticTriggerPolicy policy=new DiagnosticTriggerPolicy();
     private static final DiagnosticCyclePolicy cycles=new DiagnosticCyclePolicy();
     private static final Map<String,Long> outageTimes=new HashMap<>();
@@ -46,13 +47,48 @@ final class DiagnosticMonitor {
     static String status(Context c){
         if(manual)return enabled(c)?"Automático habilitado · sessão manual tem prioridade.":"Automático desativado · sessão manual ativa.";
         if(automatic)return "Diagnóstico automático ativo · "+detail+". "+elapsed()+" · logs sem vídeo.";
-        return enabled(c)?"Automático habilitado · aguardando uma desconexão.":"Diagnóstico automático desativado.";
+        return enabled(c)?"Monitoramento ativo":"Monitoramento desativado";
     }
     static String elapsed(){long s=Math.max(0,SystemClock.elapsedRealtime()-sessionStart)/1000;return String.format(Locale.ROOT,"%02dh %02dm %02ds",s/3600,(s/60)%60,s%60);}
     static synchronized void start(Context c){
         if(!started.compareAndSet(false,true))return;
         app=c.getApplicationContext();
+        // Settings notifications are observed without modifying developer options.
+        android.database.ContentObserver observer=new android.database.ContentObserver(new android.os.Handler(android.os.Looper.getMainLooper())){
+            @Override public void onChange(boolean selfChange){IO.execute(()->auditSettings());}
+        };
+        for(String key:new String[]{"development_settings_enabled","adb_enabled","adb_wifi_enabled","adb_allowed_connection_time"}){
+            try{app.getContentResolver().registerContentObserver(android.provider.Settings.Global.getUriFor(key),false,observer);}
+            catch(RuntimeException ignored){}
+        }
         IO.scheduleWithFixedDelay(()->{try{sample();}catch(RuntimeException ex){event("Amostra indisponível: "+ex.getClass().getSimpleName());}},0,5,TimeUnit.SECONDS);
+    }
+    private static void auditSettings(){
+        if(app==null||(!enabled(app)&&!manual&&!automatic))return;
+        String integrity=INTEGRITY.sample(app);
+        if(!integrity.isEmpty())event("Integridade Android: "+integrity);
+    }
+    static void authorizationFailure(Context c,String type){
+        start(c);
+        IO.execute(()->{if(enabled(app)){INTEGRITY.authFailure(app,type);event(type);}});
+    }
+    // Prepare a fresh log snapshot only when there is no completed archive.
+    // A manual session's video must not be overwritten by an export.
+    static void prepareZip(Context c,java.util.function.Consumer<Boolean> done){
+        start(c);
+        IO.execute(()->{
+            boolean ok=false;
+            try{
+                auditSettings();
+                if(DiagnosticArchive.latest(app).isFile())ok=true;
+                else if(!manual&&!DiagnosticRecordingService.busy()){
+                    sample();checkpoint("Exportação de diagnóstico",null,false);
+                    ok=DiagnosticArchive.latest(app).isFile();
+                }
+                if(ok)DiagnosticArchive.attachIntegrity(app,IntegrityAudit422.history(app));
+            }catch(Exception ex){ok=false;DiagnosticArchive.status(app,"Falha ao preparar ZIP · cópia anterior preservada.");}
+            finally{done.accept(ok);}
+        });
     }
     static void setEnabled(Context c,boolean value){
         start(c);
@@ -142,6 +178,7 @@ final class DiagnosticMonitor {
     }
     private static void sample(){
         Context c=app;if(c==null||(!enabled(c)&&!manual&&!automatic))return;
+        auditSettings();
         boolean adb=LocalAdbBridge.enabled(c)&&!LocalAdbBridge.pairing();
         boolean debugging=AdbWifiRecovery.wifiDebugOn(c);
         boolean wifi=false, known=false;
@@ -213,18 +250,19 @@ final class DiagnosticMonitor {
         java.lang.Process p=logcat;logcat=null;if(p!=null)p.destroy();
         logThread=null;
     }
-    private static void checkpoint(String reason,File video){
+    private static void checkpoint(String reason,File video){checkpoint(reason,video,true);}
+    private static void checkpoint(String reason,File video,boolean autoSend){
         Context c=app;File dir=DiagnosticArchive.dir(c);
         File log=new File(dir,"bridge.log"), state=new File(dir,"estado.log");
         lastCheckpoint=SystemClock.elapsedRealtime();
         try{
-            String trace=bridge.snapshot();write(log,trace.isEmpty()?"Sem eventos logcat capturados até este ponto.\n":trace);write(state,events.snapshot());
+            String trace=bridge.snapshot();write(log,trace.isEmpty()?"Sem eventos logcat capturados até este ponto.\n":trace);write(state,"Integridade Android (valores disponíveis ao Bridge; sem chaves):\n"+IntegrityAudit422.history(c)+"\nEventos recentes:\n"+events.snapshot());
             String version=c.getPackageManager().getPackageInfo(c.getPackageName(),0).versionName;
             String summary="MLOG Bridge "+version+"\nModo: "+(manual?"manual":"automático")+"\nDuração ms: "+Math.max(0,SystemClock.elapsedRealtime()-sessionStart)
                 +"\nResultado: "+reason+"\nColetor: "+OrderNotesClient.deviceName(c)+"\nAndroid: "+Build.VERSION.RELEASE+"\nModelo: "+Build.MODEL
                 +"\nVídeo: "+(video!=null&&video.isFile()?"presente":"ausente")+"\nSem áudio. Logs em buffer rotativo; preserva os registros recentes.\n";
             DiagnosticArchive.finish(c,video,log,state,summary);
-            if(!manual)DiagnosticArchive.retry(c);
+            if(!manual&&autoSend)DiagnosticArchive.retry(c);
         }catch(Exception ex){DiagnosticArchive.status(c,"Falha ao salvar diagnóstico · ZIP anterior preservado ("+ex.getClass().getSimpleName()+").");}
         finally{log.delete();state.delete();}
     }

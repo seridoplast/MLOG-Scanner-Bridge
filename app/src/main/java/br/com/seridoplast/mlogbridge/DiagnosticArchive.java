@@ -73,6 +73,58 @@ final class DiagnosticArchive {
             }
         }finally{tmp.delete();}
     }
+    // Refresh the small audit entry while preserving every existing capture,
+    // including the manual video. Atomic replacement keeps uploads consistent.
+    static void attachIntegrity(Context c,String history)throws Exception{
+        if(history.isEmpty())return;
+        byte[] audit=history.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if(audit.length>256*1024)throw new IOException("Auditoria excede limite");
+        synchronized(ARCHIVE_LOCK){
+            File src=latest(c);if(!src.isFile())return;
+            File tmp=File.createTempFile("diagnostico-export-",".tmp",dir(c));
+            try{
+                try(java.util.zip.ZipFile zip=new java.util.zip.ZipFile(src)){
+                    ZipEntry previous=zip.getEntry("integridade.log");
+                    if(previous!=null && previous.getSize()==audit.length){
+                        try(InputStream in=zip.getInputStream(previous)){
+                            ByteArrayOutputStream bytes=new ByteArrayOutputStream();byte[] buf=new byte[8192];int n;
+                            while((n=in.read(buf))!=-1){bytes.write(buf,0,n);if(bytes.size()>audit.length)break;}
+                            if(java.util.Arrays.equals(audit,bytes.toByteArray()))return;
+                        }
+                    }
+                    try(ZipOutputStream out=new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))){
+                        out.setLevel(java.util.zip.Deflater.BEST_SPEED);
+                        java.util.Enumeration<? extends ZipEntry> entries=zip.entries();
+                        long total=0;byte[] buf=new byte[32768];
+                        while(entries.hasMoreElements()){
+                            ZipEntry entry=entries.nextElement();
+                            if("integridade.log".equals(entry.getName()))continue;
+                            out.putNextEntry(new ZipEntry(entry.getName()));
+                            try(InputStream in=zip.getInputStream(entry)){
+                                int n;while((n=in.read(buf))!=-1){
+                                    total+=n;if(total>MAX_ZIP*2)throw new IOException("Relatório excede limite");
+                                    out.write(buf,0,n);
+                                }
+                            }
+                            out.closeEntry();
+                        }
+                        out.putNextEntry(new ZipEntry("integridade.log"));out.write(audit);out.closeEntry();
+                    }
+                }
+                if(tmp.length()>MAX_ZIP)throw new IOException("Limite do diagnóstico excedido");
+                try{Files.move(tmp.toPath(),src.toPath(),StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);}
+                catch(java.nio.file.AtomicMoveNotSupportedException e){Files.move(tmp.toPath(),src.toPath(),StandardCopyOption.REPLACE_EXISTING);}
+                prefs(c).edit().remove(SENT).putString("diagnostic_generation",java.util.UUID.randomUUID().toString()).apply();
+                status(c,"ZIP salvo no coletor.");lastAttempt=-300000L;
+            }finally{tmp.delete();}
+        }
+    }
+    static void sendNow(Context c){
+        if(!uploading.get()){
+            synchronized(ARCHIVE_LOCK){prefs(c).edit().remove(SENT).apply();}
+        }
+        retry(c);
+    }
     private static String archiveId(Context c){return prefs(c).getString("diagnostic_generation",latest(c).lastModified()+":"+latest(c).length());}
     static void retry(Context c){lastAttempt=-300000L;tick(c);}
     static void tick(Context context){
@@ -98,7 +150,7 @@ final class DiagnosticArchive {
                 URI target=endpoint(c).isEmpty()?new URI("https",null,saved.getHost(),8443,null,null,null):new URI(endpoint(c));
                 URI url=new URI("https",null,target.getHost(),target.getPort(),"/api/device/diagnostics","id="+OrderNotesClient.deviceId(c),null);
                 conn=(HttpsURLConnection)url.toURL().openConnection();
-                String certPin=pin(c);
+                String certPin=RankingClient422.effectivePin(c,target.getHost());
                 if(!certPin.isEmpty()){
                     X509TrustManager trust=new X509TrustManager(){
                         public X509Certificate[] getAcceptedIssuers(){return new X509Certificate[0];}
