@@ -1,9 +1,6 @@
 package main
 
 import (
-	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"net"
@@ -88,49 +85,10 @@ func (s *Server) resetNames(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, map[string]int{"reset": count})
 }
 
-// Separate authenticated TLS listener. Collector endpoints are never available here.
-type webAdminKey struct{}
-
-func (s *Server) webAdminHandler(user, password string) http.Handler {
-	uh := sha256.Sum256([]byte(user))
-	ph := sha256.Sum256([]byte(password))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		if r.TLS == nil {
-			http.Error(w, "HTTPS obrigatório", 403)
-			return
-		}
-		u, p, ok := r.BasicAuth()
-		a := sha256.Sum256([]byte(u))
-		b := sha256.Sum256([]byte(p))
-		if !ok || subtle.ConstantTimeCompare(a[:], uh[:])&subtle.ConstantTimeCompare(b[:], ph[:]) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="Central Seridoplast", charset="UTF-8"`)
-			http.Error(w, "Autenticação necessária", 401)
-			return
-		}
-		if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/assets/") && !strings.HasPrefix(r.URL.Path, "/api/admin/") {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != "GET" && r.Method != "HEAD" && r.Header.Get("Origin") != "https://"+r.Host {
-			http.Error(w, "Origem recusada", 403)
-			return
-		}
-		if o := r.Header.Get("Origin"); o != "" && o != "https://"+r.Host {
-			http.Error(w, "Origem recusada", 403)
-			return
-		}
-		s.handle(w, r.WithContext(context.WithValue(r.Context(), webAdminKey{}, true)))
-	})
-}
 func (s *Server) startWebAdmin(addr, cert, key string) error {
-	user := os.Getenv("SERIDOPLAST_WEB_USER")
 	password := os.Getenv("SERIDOPLAST_WEB_PASSWORD")
-	if user == "" || len(password) < 16 || cert == "" || key == "" {
-		return errors.New("modo web remoto requer SERIDOPLAST_WEB_USER, senha de pelo menos 16 caracteres, certificado e chave TLS")
+	if len(password) < 8 || len(password) > 256 || cert == "" || key == "" {
+		return errors.New("modo web remoto requer SERIDOPLAST_WEB_PASSWORD (8 a 256 caracteres), certificado e chave TLS")
 	}
 	pair, err := tls.LoadX509KeyPair(cert, key)
 	if err != nil {
@@ -140,7 +98,8 @@ func (s *Server) startWebAdmin(addr, cert, key string) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: s.webAdminHandler(user, password), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}}
+	setDiagnosticFingerprint(pair.Certificate[0])
+	srv := &http.Server{Handler: resilientHTTP(s.webAdminHandler(password)), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 15 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}}
 	go func() {
 		if err := srv.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
 			panic(err)

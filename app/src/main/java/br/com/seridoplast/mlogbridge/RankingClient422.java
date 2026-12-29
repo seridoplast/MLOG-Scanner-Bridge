@@ -85,7 +85,7 @@ final class RankingClient422 {
             return new Snapshot(url,new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8)));
         }finally{h.disconnect();}
     }
-    private static SSLSocketFactory pinned(String pin)throws GeneralSecurityException{
+    static SSLSocketFactory pinned(String pin)throws GeneralSecurityException{
         if(!pin.matches("[a-f0-9]{64}"))throw new GeneralSecurityException("Certificado inválido");
         byte[] expected=new byte[32];for(int i=0;i<32;i++)expected[i]=(byte)Integer.parseInt(pin.substring(2*i,2*i+2),16);
         X509TrustManager trust=new X509TrustManager(){

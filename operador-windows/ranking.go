@@ -33,41 +33,169 @@ func (s *Server) collectorName(id string) string {
 	}
 	return "Coletor " + id
 }
-func (s *Server) noteSessions(events []ProductivityEvent) []NoteSession {
-	active := map[string]*NoteSession{}
-	sessions := []NoteSession{}
+
+// A collector's explicit note scan and its visible order number are two
+// different identifiers. Track them together, without relying on the footer login.
+// A lingering header for the previous order immediately after a new scan must
+// not bind the new session to the old order or close it a second time.
+type noteBoundary struct {
+	note, order, previousOrder string
+}
+
+func (b *noteBoundary) onNote(code string) bool {
+	if code == "" || sameNoteCode(b.note, code) {
+		return false
+	}
+	if b.note == "" && sameNoteCode(b.order, code) {
+		b.note = code
+		return false
+	}
+	changed := b.note != "" || b.order != ""
+	previous := b.order
+	if previous == "" {
+		previous = b.previousOrder
+	}
+	*b = noteBoundary{note: code, previousOrder: previous}
+	return changed
+}
+
+// Returns whether an established session ended, and whether the header was
+// stale. Only a distinct observed order is evidence of a new boundary.
+func (b *noteBoundary) onOrder(order string) (changed, stale bool) {
+	if order == "" || b.order == order {
+		return false, false
+	}
+	if b.order == "" {
+		if b.note != "" && b.previousOrder == order && b.note != order {
+			return false, true
+		}
+		b.order, b.previousOrder = order, ""
+		return false, false
+	}
+	*b = noteBoundary{order: order}
+	return true, false
+}
+
+// Count a physical barcode only once in the active note, independent of replay
+// order. Use the same boundary rules as the note completion counter.
+func uniqueItemEvents(events []ProductivityEvent) []ProductivityEvent {
+	type context struct {
+		boundary noteBoundary
+		codes    map[string]bool
+	}
+	active := map[string]*context{}
+	out := make([]ProductivityEvent, 0, len(events))
 	for _, e := range events {
-		n := active[e.DeviceID]
+		c := active[e.DeviceID]
+		if c == nil {
+			c = &context{codes: map[string]bool{}}
+			active[e.DeviceID] = c
+		}
 		switch e.Kind {
-		case "note":
-			if n != nil && n.Note == e.Code && strings.EqualFold(n.Operator, e.Operator) {
+		case "note", "break-note":
+			firstNote := c.boundary.note == "" && c.boundary.order == ""
+			if c.boundary.onNote(e.Code) || firstNote {
+				c.codes = map[string]bool{}
+			}
+			if e.Kind == "note" && c.boundary.order == "" {
+				c.boundary.onOrder(e.Order)
+			}
+		case "order", "break-order", "product":
+			if changed, _ := c.boundary.onOrder(e.Order); changed {
+				c.codes = map[string]bool{}
+			}
+		}
+		if e.Kind == "break-note" || e.Kind == "break-order" {
+			e.Kind = "break"
+		}
+		if e.Kind == "product" {
+			if c.codes[e.Code] {
 				continue
 			}
-			if n != nil {
-				if n.Note != e.Code {
-					n.Finished = e.At
-					n.NextNote = e.Code
-				}
-				sessions = append(sessions, *n)
+			c.codes[e.Code] = true
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// A distinct physical note or confirmed header closes the previous note on the
+// same collector/role. A login change by itself never completes a note.
+func (s *Server) noteSessions(events []ProductivityEvent) []NoteSession {
+	type context struct {
+		boundary noteBoundary
+		session  *NoteSession
+		seen     map[string]bool
+	}
+	active := map[string]*context{}
+	sessions := []NoteSession{}
+	start := func(c *context, e ProductivityEvent) {
+		c.seen = map[string]bool{}
+		c.session = &NoteSession{DeviceID: e.DeviceID, Name: s.collectorName(e.DeviceID), Operator: e.Operator, Note: c.boundary.note, Order: c.boundary.order, Started: e.At, eligible: s.rankingEligible(e)}
+	}
+	close := func(c *context, e ProductivityEvent, next string) {
+		if c.session == nil {
+			return
+		}
+		c.session.Finished = e.At
+		c.session.NextNote = next
+		sessions = append(sessions, *c.session)
+	}
+	for _, e := range events {
+		if strings.HasPrefix(e.Screen, "conferencia_") {
+			continue
+		}
+		c := active[e.DeviceID]
+		if c == nil {
+			c = &context{}
+			active[e.DeviceID] = c
+		}
+		switch e.Kind {
+		case "note":
+			changed := c.boundary.onNote(e.Code)
+			if changed {
+				close(c, e, e.Code)
+				start(c, e)
+			} else if c.session == nil {
+				start(c, e)
 			}
-			active[e.DeviceID] = &NoteSession{DeviceID: e.DeviceID, Name: s.collectorName(e.DeviceID), Operator: e.Operator, Note: e.Code, Started: e.At, eligible: s.rankingEligible(e)}
-		case "order":
-			if n != nil && strings.EqualFold(n.Operator, e.Operator) && n.Order == "" {
-				n.Order = e.Order
+			c.session.Note = c.boundary.note
+			if e.Order != "" {
+				// The physical scan is authoritative; an attached header is
+				// useful only to associate the new note, not to close it again.
+				if c.boundary.order == "" {
+					c.boundary.onOrder(e.Order)
+					c.session.Order = c.boundary.order
+				}
 			}
-		case "product":
-			if n != nil && strings.EqualFold(n.Operator, e.Operator) {
-				if n.Order == "" {
-					n.Order = e.Order
-				}
-				if e.Order == "" || n.Order == e.Order {
-					n.Products++
-				}
+		case "order", "product":
+			changed, stale := c.boundary.onOrder(e.Order)
+			if changed {
+				close(c, e, e.Order)
+				start(c, e)
+			} else if c.session == nil && c.boundary.order != "" {
+				start(c, e)
+			}
+			if c.session == nil {
+				continue
+			}
+			c.session.Order = c.boundary.order
+			if c.session.Operator == "" && e.Operator != "" {
+				c.session.Operator = e.Operator
+			}
+			same := c.session.Operator == "" || e.Operator == "" || strings.EqualFold(c.session.Operator, e.Operator)
+			// Explicit order evidence remains valid even when the footer login
+			// is stale. A bare product from a different login is not evidence.
+			if e.Kind == "product" && (same || (!stale && e.Order != "")) && !c.seen[e.Code] {
+				c.seen[e.Code] = true
+				c.session.Products++
 			}
 		}
 	}
-	for _, n := range active {
-		sessions = append(sessions, *n)
+	for _, c := range active {
+		if c.session != nil {
+			sessions = append(sessions, *c.session)
+		}
 	}
 	sort.SliceStable(sessions, func(i, j int) bool { return sessions[i].Started > sessions[j].Started })
 	return sessions
@@ -81,19 +209,29 @@ func (s *Server) rankingReport(start, end time.Time, selected, search string) pr
 	unknown := 0
 	for _, e := range events {
 		if !s.rankingEligible(e) {
-			if e.Kind == "product" || e.Kind == "note" {
+			switch e.Kind {
+			case "product":
 				e.Kind = "break"
-				e.Operator = s.collectorName(e.DeviceID)
-				filtered = append(filtered, e)
+			case "note":
+				e.Kind = "break-note"
+			case "order":
+				e.Kind = "break-order"
+			default:
+				continue
 			}
+			filtered = append(filtered, e)
 			continue
 		}
 		if e.Operator == "" && e.At >= start.UnixMilli() && e.At < end.UnixMilli() {
 			unknown++
 		}
-		e.RankLogin = e.Operator
-		e.Operator = s.collectorName(e.DeviceID)
 		filtered = append(filtered, e)
+	}
+	// Deduplicate before replacing the login with the collector display name.
+	filtered = uniqueItemEvents(filtered)
+	for i := range filtered {
+		filtered[i].RankLogin = filtered[i].Operator
+		filtered[i].Operator = s.collectorName(filtered[i].DeviceID)
 	}
 	tmp := &Server{devices: s.devices, productivity: filtered}
 	out := tmp.productivityReport(start, end, selected)
@@ -128,6 +266,23 @@ func (s *Server) rankingReport(start, end time.Time, selected, search string) pr
 			out.Sessions = append(out.Sessions, n)
 		}
 	}
+	// Every selected collector appears even with zero scans or offline.
+	for id, enabled := range s.db.RankingParticipants {
+		if !enabled {
+			continue
+		}
+		if _, ok := s.devices[id]; !ok {
+			continue
+		}
+		name := s.collectorName(id)
+		key := "user:" + strings.ToLower(name)
+		if byKey[key] == nil {
+			row := &ProductivityRow{Key: key, Name: name, Identified: true, Devices: []string{name}}
+			out.Rows = append(out.Rows, row)
+			byKey[key] = row
+		}
+	}
+	sort.Slice(out.Rows, func(i, j int) bool { return out.Rows[i].Key < out.Rows[j].Key })
 	return out
 }
 func (s *Server) rankingSettings(w http.ResponseWriter, r *http.Request) {
@@ -250,6 +405,14 @@ func (s *Server) deleteCollector(w http.ResponseWriter, r *http.Request) {
 	}
 	s.db.DeletedCollectorBefore[in.ID] = time.Now().UnixMilli()
 	delete(s.db.Devices, in.ID)
+    delete(s.db.APKDeviceKeys, in.ID)
+    for pkg, policy := range s.db.APKReleases {
+        if policy.All {continue}
+        ids:=[]string{}
+        for _,id:=range policy.IDs {if id!=in.ID{ids=append(ids,id)}}
+        if len(ids)==0{delete(s.db.APKReleases,pkg)}else{policy.IDs=ids;s.db.APKReleases[pkg]=policy}
+    }
+	delete(s.db.RoleHistory, in.ID)
 	delete(s.db.RankingParticipants, in.ID)
 	for i := len(s.db.DeviceOrder) - 1; i >= 0; i-- {
 		if s.db.DeviceOrder[i] == in.ID {

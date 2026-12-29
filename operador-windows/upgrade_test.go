@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -65,12 +66,29 @@ func TestRemoteWebGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := s.webAdminHandler("admin", "a-long-test-password")
+	h := s.webAdminHandler("test@123")
+	login := httptest.NewRequest("POST", "https://central.local/login", strings.NewReader("password=test%40123"))
+	login.Header.Set("Origin", "https://central.local")
+	login.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	lw := httptest.NewRecorder()
+	h.ServeHTTP(lw, login)
+	if lw.Code != 303 {
+		t.Fatalf("login %d", lw.Code)
+	}
+	var cookie *http.Cookie
+	for _, c := range lw.Result().Cookies() {
+		if c.Name == webCookie {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatal("missing cookie")
+	}
 	check := func(method, path, origin string, auth bool, want int) {
 		r := httptest.NewRequest(method, "https://central.local"+path, nil)
 		r.RemoteAddr = "192.168.1.5:1234"
 		if auth {
-			r.SetBasicAuth("admin", "a-long-test-password")
+			r.AddCookie(cookie)
 		}
 		if origin != "" {
 			r.Header.Set("Origin", origin)

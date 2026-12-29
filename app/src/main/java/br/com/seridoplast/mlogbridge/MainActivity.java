@@ -32,6 +32,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.List;
+import java.util.ArrayList;
 import java.util.ArrayDeque;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -77,9 +78,9 @@ public final class MainActivity extends Activity {
     private String lastSymbology;
     private String lastMetadataFields;
     private long lastThemeTapAt;
-    private TextView githubUpdateStatus, adbStatus, recoveryStatus;
-    private boolean githubChecking;
-    private File githubPendingInstall;
+    private TextView centralUpdateStatus, adbStatus, recoveryStatus;
+    private boolean centralChecking;
+    private ReadyUpdate centralPendingInstall;
 
     private final BroadcastReceiver scannerTest = new BroadcastReceiver(){
         @Override public void onReceive(Context context,Intent intent){
@@ -384,7 +385,7 @@ public final class MainActivity extends Activity {
         }
         root.addView(footer);
         rankBody=null;rankStatus=null;
-        diagProgress=null;diagAutoStatus=null;diagZipStatus=null;githubUpdateStatus=null;adbStatus=null;recoveryStatus=null;preview=null;lastStatus=null;barcodeFormatStatus=null;barcodeArtifactStatus=null;
+        diagProgress=null;diagAutoStatus=null;diagZipStatus=null;centralUpdateStatus=null;adbStatus=null;recoveryStatus=null;preview=null;lastStatus=null;barcodeFormatStatus=null;barcodeArtifactStatus=null;
         barcodeFieldsStatus=null;serviceState=null;adbSettingsStatus=null;scannerConnectionStatus=null;
         scannerConnectionTitle=null;scannerConnectionDot=null;scanHint=null;historyCount=null;
         recentReadsList=null;lastRenderedRead="";setupWarningCard=null;setupWarningLabel=null;
@@ -798,7 +799,7 @@ public final class MainActivity extends Activity {
     private LinearLayout rankBody;
     private TextView rankStatus;
     private long nextRankRefresh;
-    private boolean rankBusy,rankError,visibleActivity;
+    private boolean rankBusy,rankError,visibleActivity,rankExpanded;
     private String rankProblem="";
     private void statistics(){
         title("Estatísticas",null);
@@ -806,6 +807,9 @@ public final class MainActivity extends Activity {
         sectionHeader(c,R.drawable.ui_check_circle,"Ranking da Central");
         rankStatus=label("Consultando…",12,muted,true);space(c,8);c.addView(rankStatus);
         rankBody=column();space(c,8);c.addView(rankBody);
+        TextView expandRanking=action(rankExpanded?"Recolher ranking  ▴":"Expandir ranking completo  ▾",false,()->{});
+        c.addView(expandRanking);
+        expandRanking.setOnClickListener(v->{rankExpanded=!rankExpanded;expandRanking.setText(rankExpanded?"Recolher ranking  ▴":"Expandir ranking completo  ▾");renderRanking();});
         button(c,"Atualizar ranking",false,()->{nextRankRefresh=0;refreshRanking();});
         renderRanking();
         nextRankRefresh=0;refreshRanking();
@@ -922,8 +926,10 @@ public final class MainActivity extends Activity {
     private void rankSection(LinearLayout body,String heading,List<MobileRanking422.Row> rows,int own,String criterion){
         space(body,14);body.addView(label(heading+" · "+criterionLabel(criterion),13,ink,true));
         if(rows.isEmpty()){subtitle(body,"Sem participantes");return;}
-        for(int i:MobileRanking422.compact(rows.size(),own)){
-            if(i>2&&i!=3)subtitle(body,"…");
+        List<Integer> positions=MobileRanking422.compact(rows.size(),own);
+        if(rankExpanded){positions=new ArrayList<>();for(int i=0;i<rows.size();i++)positions.add(i);}
+        for(int i:positions){
+            if(!rankExpanded&&i>3)subtitle(body,"…");
             MobileRanking422.Row item=rows.get(i);
             boolean mine=i==own;
             LinearLayout r=row();r.setGravity(Gravity.CENTER_VERTICAL);r.setPadding(dp(9),dp(9),dp(9),dp(9));
@@ -1028,11 +1034,10 @@ public final class MainActivity extends Activity {
     private void about(){
         title("Versão "+installedVersionName(),null);
         LinearLayout updates=card();updates.addView(label("Atualizações",17,ink,true));
-        githubUpdateStatus=label(prefs.getString(BridgeUpdater.LAST_STATUS,"Aguardando verificação."),13,muted,false);
-        space(updates,9);updates.addView(githubUpdateStatus);
-        button(updates,"Verificar atualizações",true,()->{DebugUpdateAccess.lock();checkGitHubUpdate(false);});
-        button(updates,"Versões de teste",false,()->{DebugUpdateAccess.lock();requireDebugPassword(()->checkGitHubUpdate(true));});
-        button(updates,"Instalar APK baixado",false,this::installCachedAdb);
+        centralUpdateStatus=label(prefs.getString(BridgeUpdater.LAST_STATUS,"Aguardando verificação."),13,muted,false);
+        space(updates,9);updates.addView(centralUpdateStatus);
+        subtitle(updates,"Versões liberadas pela Central de Operações.");
+        button(updates,"Verificar atualizações",true,this::checkCentralUpdates);
 
         LinearLayout control=card();control.addView(label("Permissões",17,ink,true));
         button(control,"Acessibilidade",false,()->startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
@@ -1040,10 +1045,8 @@ public final class MainActivity extends Activity {
             Uri.parse("package:"+getPackageName()))));
     }
     private void setUpdateStatus(String text){
-        if(githubUpdateStatus!=null) githubUpdateStatus.setText(text);
-    }
-    private void requireDebugPassword(Runnable action){
-        requirePassword(false,action);
+        BridgeUpdater.status(this,text);
+        if(centralUpdateStatus!=null)centralUpdateStatus.setText(text);
     }
     private void requirePassword(boolean zebra,Runnable action){
         if(!zebra && DebugUpdateAccess.allowed()){action.run();return;}
@@ -1071,199 +1074,123 @@ public final class MainActivity extends Activity {
             .setNegativeButton("Cancelar",null).show();
     }
 
-    private void installCachedAdb(){
-        try {
-            GitHubReleaseUpdater.Update update=GitHubReleaseUpdater.cachedVerified(this);
-            if(update==null){setUpdateStatus("Nao ha APK novo no armazenamento.");return;}
-            if(update.debug && !DebugUpdateAccess.allowed()){
-                requireDebugPassword(this::installCachedAdb);return;
-            }
-        } catch(Exception ex) {setUpdateStatus("Falha ao validar APK: "+ex.getMessage());return;}
-        installCachedAdbAuthorized();
+    private static final class ReadyUpdate {
+        final CentralUpdateClient423.Job job;final File apk;
+        ReadyUpdate(CentralUpdateClient423.Job job,File apk){this.job=job;this.apk=apk;}
     }
-
-    private void installCachedAdbAuthorized(){
-
-        if(!LocalAdbApkInstaller.available(this)){
-            setUpdateStatus("ADB indisponível. Você pode instalar pelo Android.");
-            new AlertDialog.Builder(this)
-                .setTitle("ADB indisponivel")
-                .setMessage("ADB indisponível. Deseja usar o instalador normal do Android?")
-                .setPositiveButton("Instalar pelo Android",(d,w)->installCachedViaAndroid())
-                .setNegativeButton("Cancelar",null).show();
-            return;
-        }
-        new AlertDialog.Builder(this)
-            .setTitle("Instalar atualização")
-            .setMessage("A instalacao pode reiniciar o Bridge. Feche a atividade de Separacao antes de continuar.")
-            .setPositiveButton("Instalar",(d,w)->{
-                setUpdateStatus("Validando APK e preparando sessao de instalacao...");
-                LocalAdbApkInstaller.installAsync(this,true,(ok,msg)->{
-                    setUpdateStatus(msg);
-                    if(!ok && !isFinishing() && !isDestroyed()){
-                        new AlertDialog.Builder(this)
-                            .setTitle("Instalação ADB interrompida")
-                            .setMessage(msg+"\n\nDeseja tentar pelo instalador normal do Android? A instalacao exigira sua confirmacao.")
-                            .setPositiveButton("Instalar pelo Android",(dialog,which)->installCachedViaAndroid())
-                            .setNegativeButton("Depois",null).show();
-                    }
-                });
-            })
-            .setNegativeButton("Cancelar",null).show();
-    }
-    /** Card-based release picker, not the Android's old simple_list_item dialog. */
-    private void showReleasePicker(java.util.List<GitHubReleaseUpdater.ReleaseInfo> items,long installed){
-        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(false);
-        LinearLayout panel=column();panel.setPadding(dp(20),dp(22),dp(20),dp(18));
-        panel.setBackground(shape(card,line,23));scroll.addView(panel);
-        LinearLayout heading=row();
-        TextView header=label("Versões disponíveis",19,ink,true);
-        LinearLayout.LayoutParams hp=new LinearLayout.LayoutParams(0,-2,1);hp.leftMargin=0;
-        heading.addView(header,hp);panel.addView(heading);
-        subtitle(panel,"Escolha uma versão para instalar.");
-        space(panel,15);
-        final AlertDialog dialog=new AlertDialog.Builder(this).setView(scroll).create();
-        int count=0;
-        for(GitHubReleaseUpdater.ReleaseInfo item:items){
-            if(count++>=25)break;
-            boolean isNew=item.versionCode>installed;
-            LinearLayout box=column();box.setPadding(dp(15),dp(14),dp(15),dp(14));
-            box.setBackground(shape(surfaceAlt,line,16));
-            LinearLayout upper=row();
-            
-            TextView ver=label(item.tag,17,ink,true);
-            LinearLayout.LayoutParams v=new LinearLayout.LayoutParams(0,-2,1);v.leftMargin=0;
-            upper.addView(ver,v);
-            TextView badge=label(item.prerelease?"TESTE":"ESTÁVEL",11,
-                item.prerelease?amber:success,true);
-            badge.setPadding(dp(9),dp(5),dp(9),dp(5));
-            badge.setBackground(shape(item.prerelease?(darkNow()?0xff403420:0xfffff3da):
-                (darkNow()?0xff1f4639:0xffe2f7eb),0,10));
-            upper.addView(badge);
-            box.addView(upper);
-            TextView detail=label(isNew?(item.prerelease?
-                "Requer senha para instalar":"Pronta para baixar e instalar"):
-                "Versão instalada ou anterior",12,muted,false);
-            LinearLayout.LayoutParams detailLp=new LinearLayout.LayoutParams(-1,-2);
-            detailLp.topMargin=dp(5);box.addView(detail,detailLp);
-            box.setAlpha(isNew?1f:.63f);
-            if(isNew){
-                box.setOnClickListener(vw->{
-                    dialog.dismiss();
-                    if(item.prerelease)requireDebugPassword(()->downloadManual(item));
-                    else downloadManual(item);
-                });
-            }
-            LinearLayout.LayoutParams r=new LinearLayout.LayoutParams(-1,-2);
-            r.bottomMargin=dp(9);panel.addView(box,r);
-        }
-        space(panel,4);
-        button(panel,"Fechar",false,dialog::dismiss);
-        dialog.show();
-        if(dialog.getWindow()!=null){
-            dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
-            dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.92f),-2);
-        }
-    }
-    private void showBridgeInstallChooser(File file,String tag,boolean prerelease){
-        LinearLayout panel=column();panel.setBackground(shape(card,line,18));
-        panel.setPadding(dp(20),dp(20),dp(20),dp(16));
-        LinearLayout head=row();head.addView(icon(R.drawable.ui_check_circle,success,25));
-        TextView title=label("Atualização pronta",19,ink,true);
-        LinearLayout.LayoutParams h=new LinearLayout.LayoutParams(0,-2,1);h.leftMargin=dp(9);
-        head.addView(title,h);panel.addView(head);
-        subtitle(panel,tag+(prerelease?" · versão de teste":" · Release estável"));
-        space(panel,8);
-        final AlertDialog dlg=new AlertDialog.Builder(this).setView(panel).create();
-        button(panel,"Instalar atualização",true,()->{dlg.dismiss();installCachedAdb();});
-        button(panel,"Instalar pelo Android",false,()->{dlg.dismiss();installVerifiedApk(file);});
-        button(panel,"Depois",false,dlg::dismiss);
-        dlg.show();
-        if(dlg.getWindow()!=null){dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
-            dlg.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.92f),-2);}
-    }
-    private void checkGitHubUpdate(boolean includeTests){
-        if(githubChecking){toast("Busca em andamento.");return;}
-        githubChecking=true;
-        setUpdateStatus("Consultando versoes...");
-        GitHubReleaseUpdater.listForManualSelection(getApplicationContext(),includeTests,new GitHubReleaseUpdater.ReleasesCallback(){
-            @Override public void error(String message){
-                githubChecking=false;setUpdateStatus("Falha: "+message);
-            }
-            @Override public void loaded(java.util.List<GitHubReleaseUpdater.ReleaseInfo> items){
-                githubChecking=false;
-                if(includeTests && !DebugUpdateAccess.allowed()){setUpdateStatus("Autorização expirada. Tente novamente.");return;}
-                if(items.isEmpty()){setUpdateStatus("Nenhuma versão disponível.");return;}
-                long current=0L;
-                try {
-                    android.content.pm.PackageInfo pkg=getPackageManager().getPackageInfo(getPackageName(),0);
-                    current=Build.VERSION.SDK_INT>=28?pkg.getLongVersionCode():pkg.versionCode;
-                } catch(Exception ignored) { }
-                final long installed=current;
-                setUpdateStatus(items.size()+" versões encontradas.");
-                showReleasePicker(items,installed);
-            }
+    private void checkCentralUpdates(){
+        if(centralChecking){toast("Busca em andamento.");return;}
+        centralChecking=true;
+        setUpdateStatus("Consultando a Central…");OrderNotesClient.heartbeat(this);
+        UI_IO.execute(()->{
+            List<CentralUpdateClient423.Release> releases=null;String error="";
+            try{releases=CentralUpdateClient423.catalog(getApplicationContext());}
+            catch(Exception ex){error="Central: "+String.valueOf(ex.getMessage());}
+            final List<CentralUpdateClient423.Release> result=releases;final String issue=error;
+            handler.post(()->{
+                centralChecking=false;
+                if(isDestroyed()||isFinishing())return;
+                if(result==null){setUpdateStatus(issue);return;}
+                if(result.isEmpty()){setUpdateStatus("Nenhuma atualização liberada para este coletor.");return;}
+                setUpdateStatus(result.size()+" versão(ões) liberada(s).");
+                if(page==3&&visibleActivity)showCentralReleases(result);
+            });
         });
     }
-
-    private void downloadManual(GitHubReleaseUpdater.ReleaseInfo choice){
-        if(githubChecking){toast("Download em andamento.");return;}
-        if(choice.prerelease && !DebugUpdateAccess.allowed()){
-            requireDebugPassword(()->downloadManual(choice));return;
+    private void showCentralReleases(List<CentralUpdateClient423.Release> releases){
+        ScrollView scroll=new ScrollView(this);
+        LinearLayout panel=column();panel.setPadding(dp(20),dp(18),dp(20),dp(18));scroll.addView(panel);
+        panel.addView(label("Versões liberadas",20,ink,true));
+        final AlertDialog dialog=new AlertDialog.Builder(this).setView(scroll).create();
+        for(CentralUpdateClient423.Release release:releases){
+            LinearLayout box=column();box.setPadding(dp(13),dp(10),dp(13),dp(10));box.setBackground(shape(surfaceAlt,line,12));
+            box.addView(label(release.tag,17,ink,true));
+            subtitle(box,String.format(Locale.forLanguageTag("pt-BR"),"%.1f MB · disponível na Central",release.size/1048576.0));
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=dp(8);panel.addView(box,lp);
+            box.setOnClickListener(v->{dialog.dismiss();downloadCentral(release);});
         }
-        githubChecking=true;
-        GitHubReleaseUpdater.downloadSelected(choice,new GitHubReleaseUpdater.Callback(){
-            @Override public void status(String message){setUpdateStatus(message);}
-            @Override public void upToDate(String message){githubChecking=false;setUpdateStatus(message);}
-            @Override public void error(String message){githubChecking=false;setUpdateStatus("Falha: "+message);}
-            @Override public void ready(File file,String tag){
-                githubChecking=false;
-                setUpdateStatus(tag+(choice.prerelease?" (teste)":" (estavel)")+" pronto.");
-                showBridgeInstallChooser(file,tag,choice.prerelease);
-            }
-        },getApplicationContext());
+        button(panel,"Fechar",false,dialog::dismiss);dialog.show();
+        if(dialog.getWindow()!=null)dialog.getWindow().setLayout((int)(getResources().getDisplayMetrics().widthPixels*.92f),-2);
     }
-
-    private void installCachedViaAndroid(){
-        try {
-            GitHubReleaseUpdater.Update checked=GitHubReleaseUpdater.cachedVerified(this);
-            if(checked==null){setUpdateStatus("Nao ha APK atualizado e validado em cache.");return;}
-            if(checked.debug && !DebugUpdateAccess.allowed()){
-                requireDebugPassword(this::installCachedViaAndroid);return;
+    private void downloadCentral(CentralUpdateClient423.Release release){
+        if(centralChecking){toast("Aguarde a consulta atual.");return;}
+        centralChecking=true;setUpdateStatus("Baixando "+release.tag+" da Central…");
+        UI_IO.execute(()->{
+            ReadyUpdate result=null;String issue="";CentralUpdateClient423.Job job=null;
+            try{
+                Context c=getApplicationContext();job=CentralUpdateClient423.select(c,release);
+                File folder=new File(c.getFilesDir(),"updates");
+                // Keep only the chosen, verified manual APK; auto fleet work has its own directory.
+                File[] older=folder.listFiles();
+                if(older!=null)for(File f:older)if(f.getName().matches("[a-f0-9]{64}\\.(apk|part)")&&!f.getName().startsWith(job.hash))f.delete();
+                File apk=CentralUpdateClient423.download(c,job,folder,()->false);
+                CentralUpdateClient423.status(c,job,"waiting","APK verificado; confirme a instalação");
+                result=new ReadyUpdate(job,apk);
+            }catch(Exception ex){
+                issue="Falha: "+String.valueOf(ex.getMessage());
+                if(job!=null)try{CentralUpdateClient423.status(getApplicationContext(),job,ex instanceof SecurityException?"rejected":"retry",issue);}catch(Exception ignored){}
             }
-            installVerifiedApk(checked.apk);
-        } catch(Exception ex) {setUpdateStatus("Falha ao verificar APK para Android: "+ex.getMessage());}
+            final ReadyUpdate ready=result;final String error=issue;
+            handler.post(()->{
+                centralChecking=false;if(isDestroyed()||isFinishing())return;
+                if(ready==null){setUpdateStatus(error);return;}
+                setUpdateStatus(ready.job.tag+" pronto para instalar.");
+                if(page==3&&visibleActivity)showCentralInstall(ready);
+            });
+        });
     }
-    private void installVerifiedApk(File apk){
-        try {
-            GitHubReleaseUpdater.Update verified=GitHubReleaseUpdater.cachedVerified(this);
-            if(verified==null || apk==null || !verified.apk.equals(apk)) {
-                setUpdateStatus("Instalacao cancelada: APK nao verificado no cache.");return;
-            }
-            if(verified.debug && !DebugUpdateAccess.allowed()){
-                requireDebugPassword(()->installVerifiedApk(apk));return;
-            }
-        } catch(Exception ex) {setUpdateStatus("APK invalido: "+ex.getMessage());return;}
-        if(apk==null || !apk.isFile()){setUpdateStatus("Arquivo da atualização não encontrado.");return;}
-        if(Build.VERSION.SDK_INT>=26 && !getPackageManager().canRequestPackageInstalls()){
-            githubPendingInstall=apk;
-            new AlertDialog.Builder(this)
-                .setTitle("Permissão para instalar atualização")
-                .setMessage("O Android precisa autorizar a instalação de atualizações por este aplicativo. Ao retornar, a instalação poderá continuar. Acessibilidade não será ativada automaticamente.")
-                .setPositiveButton("Abrir configurações",(d,w)->startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:"+getPackageName()))))
-                .setNegativeButton("Cancelar",(d,w)->githubPendingInstall=null)
-                .show();
-            return;
+    private void showCentralInstall(ReadyUpdate ready){
+        LinearLayout panel=column();panel.setPadding(dp(20),dp(18),dp(20),dp(18));panel.addView(label(ready.job.tag+" pronta",20,ink,true));
+        subtitle(panel,"Encerre a separação antes de instalar.");
+        AlertDialog dialog=new AlertDialog.Builder(this).setView(panel).create();
+        if(!ZebraPassiveMode.enabled(this)&&LocalAdbApkInstaller.available(this))
+            button(panel,"Instalar via agente local",true,()->{dialog.dismiss();installCentral(ready,false);});
+        button(panel,"Instalar pelo Android",true,()->{dialog.dismiss();installCentral(ready,true);});
+        button(panel,"Depois",false,dialog::dismiss);dialog.show();
+    }
+    private void installCentral(ReadyUpdate ready,boolean androidInstaller){
+        if(centralChecking){toast("Aguarde a operação atual.");return;}
+        if(androidInstaller&&Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
+            centralPendingInstall=ready;
+            new AlertDialog.Builder(this).setTitle("Permitir instalação")
+                .setMessage("Autorize a instalação pelo Bridge e retorne ao app.")
+                .setPositiveButton("Abrir configurações",(d,w)->startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+getPackageName()))))
+                .setNegativeButton("Cancelar",(d,w)->centralPendingInstall=null).show();return;
         }
-        try{
-            Uri uri=FileProvider.getUriForFile(this,getPackageName()+".updates",apk);
-            Intent installer=new Intent(Intent.ACTION_VIEW);
-            installer.setDataAndType(uri,"application/vnd.android.package-archive");
-            installer.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(installer);
-            setUpdateStatus("Instalador aberto. Confirme a atualização no Android.");
-        }catch(Exception ex){setUpdateStatus("Não foi possível abrir o instalador: "+ex.getMessage());}
+        centralChecking=true;setUpdateStatus("Validando autorização…");
+        UI_IO.execute(()->{
+            String message="";boolean openAndroid=false;
+            Context c=getApplicationContext();
+            try{
+                CentralUpdateClient423.verify(c,ready.job,ready.apk);
+                if(androidInstaller){
+                    // Recheck the exact assignment at the last possible moment before Android takes over.
+                    CentralUpdateClient423.status(c,ready.job,"waiting","Instalador Android autorizado; aguarda confirmação");
+                    openAndroid=true;
+                }else{
+                    if(!LocalAdbApkInstaller.available(c)||!BridgeIdleInstallWorker.isCollectorIdle(c))
+                        throw new java.io.IOException("Coletor em uso ou ADB indisponível. Aguarde ou instale pelo Android.");
+                    CentralUpdateClient423.status(c,ready.job,"installing","Instalando "+ready.job.tag);
+                    LocalAdbApkInstaller.installFleet(c,ready.apk,ready.job.tag);
+                    ready.apk.delete();message="Instalação enviada.";
+                }
+            }catch(Exception ex){
+                message=String.valueOf(ex.getMessage());
+                try{CentralUpdateClient423.status(c,ready.job,ex instanceof SecurityException?"rejected":"retry",message);}catch(Exception ignored){}
+            }
+            final boolean open=openAndroid;final String result=message;
+            handler.post(()->{
+                centralChecking=false;if(isDestroyed()||isFinishing())return;
+                if(open&&visibleActivity&&page==3){
+                    try{
+                        Uri uri=FileProvider.getUriForFile(this,getPackageName()+".updates",ready.apk);
+                        Intent intent=new Intent(Intent.ACTION_VIEW).setDataAndType(uri,"application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(intent);setUpdateStatus("Confirme a atualização no Android.");
+                    }catch(Exception ex){setUpdateStatus("Falha ao abrir instalador.");}
+                } else if(open)setUpdateStatus("APK pronto. Verifique as atualizações novamente.");
+                else {setUpdateStatus(result);if(!androidInstaller&&result.contains("Coletor em uso")&&ready.apk.isFile()&&page==3&&visibleActivity)showCentralInstall(ready);}
+            });
+        });
     }
 
     private void check(LinearLayout dest,String text,String key,boolean fallback){
@@ -1316,9 +1243,10 @@ public final class MainActivity extends Activity {
         super.onResume();
         visibleActivity=true;
         if(page==4){nextRankRefresh=0;refreshRanking();}
-        if(githubPendingInstall!=null && (Build.VERSION.SDK_INT<26 || getPackageManager().canRequestPackageInstalls())){
-            File pending=githubPendingInstall; githubPendingInstall=null;
-            handler.post(() -> installVerifiedApk(pending));
+        if(centralPendingInstall!=null){
+            ReadyUpdate pending=centralPendingInstall;centralPendingInstall=null;
+            if(Build.VERSION.SDK_INT<26||getPackageManager().canRequestPackageInstalls())handler.post(()->installCentral(pending,true));
+            else setUpdateStatus("Instalação não autorizada no Android.");
         }
         BridgeUpdater.schedule(this);
         AdbRecoveryWorker.schedule(this,false);

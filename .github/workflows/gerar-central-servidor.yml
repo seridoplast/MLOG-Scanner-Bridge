@@ -1,0 +1,61 @@
+name: Gerar Central Windows (4.0.14)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'operador-windows/**'
+      - '.github/workflows/gerar-central-servidor.yml'
+      - 'app/src/main/java/br/com/seridoplast/mlogbridge/CentralUpdatePolicy423.java'
+      - 'tests/CentralUpdatePolicy423Test.java'
+
+permissions:
+  contents: read
+jobs:
+  central:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: operador-windows/go.mod
+          cache: false
+      - name: Testar Central e catalogo interno
+        working-directory: operador-windows
+        run: go test ./...
+      - name: Testar comparacao de versoes da frota
+        working-directory: operador-windows
+        run: node fleet-v414.test.cjs
+      - name: Compilar executavel Windows
+        shell: pwsh
+        working-directory: operador-windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          $dir = Join-Path $env:RUNNER_TEMP 'Central-Operacoes-v4.0.14-SERVIDOR'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          go build -trimpath -ldflags="-s -w -H windowsgui" -o "$dir\Central.exe" .
+          if ($LASTEXITCODE -ne 0) { throw 'Build Go falhou' }
+          Copy-Item 'instalacao\Atualizar-Central.ps1','instalacao\ATUALIZAR-CENTRAL.cmd' -Destination $dir
+          Get-FileHash "$dir\Central.exe" -Algorithm SHA256
+          "CENTRAL_ARTIFACT=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Central-Operacoes-v4.0.14-SERVIDOR
+          path: ${{ env.CENTRAL_ARTIFACT }}
+          if-no-files-found: error
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Validar politica de atualizacao interna
+        run: |
+          mkdir -p /tmp/policy423
+          javac -d /tmp/policy423 app/src/main/java/br/com/seridoplast/mlogbridge/{CentralUpdatePolicy423,GitHubReleaseVersion}.java tests/CentralUpdatePolicy423Test.java
+          java -cp /tmp/policy423 br.com.seridoplast.mlogbridge.CentralUpdatePolicy423Test

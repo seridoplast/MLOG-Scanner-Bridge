@@ -209,6 +209,11 @@ final class LocalAdbBridge {
         PairAttempt(PairCallback cb){this.cb=cb;}
     }
     static boolean pairing(){return pairing!=null || LocalAdbPairService.searching();}
+    // Cancel only this abandoned handshake. Keep stored keys, authorizations and the local agent.
+    static void restartPairing(){
+        PairAttempt current=pairing;
+        if(current!=null)finishPair(current,false,"Pareamento reiniciado");
+    }
     private static void finishPair(PairAttempt attempt,boolean ok,String message){
         synchronized(PAIR_LOCK){
             if(pairing!=attempt)return;

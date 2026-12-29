@@ -72,8 +72,11 @@ public final class LocalAdbPairService extends Service {
         return START_NOT_STICKY;
     }
     private void begin() {
-        // Duplicate taps do not restart a running session or invalidate a submitted code.
-        if(session!=null)return;
+        // Each new tap explicitly replaces the previous discovery/code session.
+        // Invalidate old callbacks first; don't clear saved keys or authorized networks.
+        session=null;searching=false;submitting=false;endpoint=null;
+        main.removeCallbacks(expiry);stopDiscovery();
+        LocalAdbBridge.restartPairing();
         if(nm==null || Build.VERSION.SDK_INT<30){stopSelf();return;}
         session=UUID.randomUUID().toString(); started=SystemClock.elapsedRealtime(); generation=0; submitting=false; endpoint=null;
         try {

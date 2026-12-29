@@ -44,6 +44,7 @@ type Deployment struct {
 	Status     string `json:"status"`
 	Detail     string `json:"detail"`
 	Created    string `json:"created"`
+	Manual     bool   `json:"manual,omitempty"`
 }
 
 func (s *Server) apkPath(id string) string {
@@ -56,7 +57,7 @@ func (s *Server) deploymentForLocked(d Device) *Deployment {
 			continue
 		}
 		if versionNumber(d.BridgeVersion) >= versionNumber(j.Tag) {
-			if strings.TrimPrefix(j.Tag, "v") == d.BridgeVersion {
+			if versionNumber(j.Tag) == versionNumber(d.BridgeVersion) {
 				j.Status = "installed"
 				j.Detail = "Versão confirmada pelo coletor"
 			} else {
@@ -66,7 +67,7 @@ func (s *Server) deploymentForLocked(d Device) *Deployment {
 			_ = s.save()
 			continue
 		}
-		return j
+		if !j.Manual { return j }
 	}
 	return nil
 }
@@ -209,7 +210,7 @@ func (s *Server) deployHandle(w http.ResponseWriter, r *http.Request) {
 				skipped++
 				continue
 			}
-			s.db.Deployments = append(s.db.Deployments, Deployment{uid(), a.ID, a.Tag, d.ID, d.Name, "queued", "Aguardando coletor", time.Now().Format(time.RFC3339)})
+			s.db.Deployments = append(s.db.Deployments, Deployment{ID:uid(), PackageID:a.ID, Tag:a.Tag, DeviceID:d.ID, DeviceName:d.Name, Status:"queued", Detail:"Aguardando coletor", Created:time.Now().Format(time.RFC3339)})
 			count++
 		}
 		if count == 0 {
@@ -231,19 +232,27 @@ func (s *Server) deployHandle(w http.ResponseWriter, r *http.Request) {
 		job := r.URL.Query().Get("job")
 		s.Lock()
 		var pkg string
+		if !s.jobCredentialLocked(r,id) { s.Unlock(); fail(w,403,"Coletor não identificado ou chave individual inválida"); return }
 		for _, j := range s.db.Deployments {
-			if j.ID == job && j.DeviceID == id && j.Status != "installed" && j.Status != "cancelled" && j.Status != "rejected" {
+			if j.ID == job && j.DeviceID == id && !terminalDeployment(j.Status) && (!j.Manual || (r.TLS != nil && s.releaseAllowsLocked(j.PackageID, id))) {
 				pkg = j.PackageID
 				break
 			}
 		}
-		s.Unlock()
 		if pkg == "" {
+			s.Unlock()
 			fail(w, 403, "Atualização não destinada ao coletor")
 			return
 		}
+		f, err := os.Open(s.apkPath(pkg))
+		s.Unlock()
+		if err != nil { fail(w, 404, "APK indisponível"); return }
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() { fail(w, 404, "APK indisponível"); return }
 		w.Header().Set("Content-Type", "application/vnd.android.package-archive")
-		http.ServeFile(w, r, s.apkPath(pkg))
+		w.Header().Set("Cache-Control", "no-store")
+		http.ServeContent(w, r, "bridge.apk", info.ModTime(), f)
 	case "/api/device/apk/status":
 		if r.Method != "POST" {
 			fail(w, 405, "metodo")
@@ -264,9 +273,11 @@ func (s *Server) deployHandle(w http.ResponseWriter, r *http.Request) {
 		}
 		s.Lock()
 		defer s.Unlock()
+		if !s.jobCredentialLocked(r,in.ID) { fail(w,403,"Coletor não identificado ou chave individual inválida"); return }
 		for i := range s.db.Deployments {
 			j := &s.db.Deployments[i]
-			if j.ID == in.Job && j.DeviceID == in.ID && j.Status != "installed" && j.Status != "cancelled" && j.Status != "rejected" {
+			if j.ID == in.Job && j.DeviceID == in.ID && !terminalDeployment(j.Status) {
+				if j.Manual && (r.TLS == nil || (!s.releaseAllowsLocked(j.PackageID, in.ID) && j.Status != "installing")) { fail(w, 403, "Versão não liberada"); return }
 				if j.Status == in.Status && j.Detail == in.Detail {
 					reply(w, 200, map[string]bool{"ok": true})
 					return
@@ -299,7 +310,7 @@ func (s *Server) deployHandle(w http.ResponseWriter, r *http.Request) {
 		defer s.Unlock()
 		for i := range s.db.Deployments {
 			j := &s.db.Deployments[i]
-			if j.ID == in.ID && (j.Status == "queued" || j.Status == "waiting" || j.Status == "retry") {
+			if j.ID == in.ID && (j.Status == "queued" || j.Status == "waiting" || j.Status == "retry" || j.Status == "downloading") {
 				prev := *j
 				j.Status = "cancelled"
 				j.Detail = "Cancelado pelo administrador"

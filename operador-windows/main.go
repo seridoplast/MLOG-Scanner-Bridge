@@ -27,7 +27,7 @@ import (
 //go:embed web/*
 var webFiles embed.FS
 
-const centralVersion = "4.0.0"
+const centralVersion = "4.0.14"
 
 type Note struct {
 	ID            string `json:"id"`
@@ -98,17 +98,23 @@ type Device struct {
 	LastObservations []DeviceObservation `json:"lastObservations,omitempty"`
 }
 type DB struct {
-	RankingParticipants    map[string]bool   `json:"rankingParticipants,omitempty"`
-	RankingBlacklist       map[string]bool   `json:"rankingBlacklist,omitempty"`
-	DeletedCollectorBefore map[string]int64  `json:"deletedCollectorBefore,omitempty"`
-	Packages               []APKPackage      `json:"packages,omitempty"`
-	Deployments            []Deployment      `json:"deployments,omitempty"`
-	Notes                  []Note            `json:"notes"`
-	Token                  string            `json:"token"`
-	Broadcasts             []Broadcast       `json:"broadcasts"`
-	Devices                map[string]Device `json:"devices,omitempty"`
-	DeviceOrder            []string          `json:"deviceOrder,omitempty"`
-	Actions                []FleetAction     `json:"actions,omitempty"`
+	RoleCorrections        []RoleCorrection            `json:"roleCorrections,omitempty"`
+	RoleHistory            map[string][]RoleAssignment `json:"roleHistory,omitempty"`
+	ProductivityResetAt    int64                       `json:"productivityResetAt,omitempty"`
+	RankingView            RankingView                 `json:"rankingView"`
+	RankingParticipants    map[string]bool             `json:"rankingParticipants,omitempty"`
+	RankingBlacklist       map[string]bool             `json:"rankingBlacklist,omitempty"`
+	DeletedCollectorBefore map[string]int64            `json:"deletedCollectorBefore,omitempty"`
+	APKDeviceKeys          map[string]string            `json:"apkDeviceKeys,omitempty"`
+	APKReleases            map[string]APKReleasePolicy  `json:"apkReleases,omitempty"`
+	Packages               []APKPackage                `json:"packages,omitempty"`
+	Deployments            []Deployment                `json:"deployments,omitempty"`
+	Notes                  []Note                      `json:"notes"`
+	Token                  string                      `json:"token"`
+	Broadcasts             []Broadcast                 `json:"broadcasts"`
+	Devices                map[string]Device           `json:"devices,omitempty"`
+	DeviceOrder            []string                    `json:"deviceOrder,omitempty"`
+	Actions                []FleetAction               `json:"actions,omitempty"`
 }
 type Server struct {
 	sync.Mutex
@@ -200,9 +206,14 @@ func (s *Server) save() error {
 			return err
 		}
 		_ = os.Remove(backup)
+		s.archiveSnapshotBestEffort()
 		return nil
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	s.archiveSnapshotBestEffort()
+	return nil
 }
 func reply(w http.ResponseWriter, code int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -273,14 +284,32 @@ func validOrder(s string) bool {
 func validText(s string) bool { return strings.TrimSpace(s) != "" && len([]rune(s)) <= 1500 }
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
+	case "/api/device/diagnostics":
+		s.diagnosticUpload(w, r)
+	case "/api/admin/diagnostics":
+		s.diagnosticsAdmin(w, r)
+	case "/api/admin/health":
+		s.health(w, r)
 	case "/api/device/productivity":
 		s.productivityIngest(w, r)
 	case "/api/admin/productivity":
 		s.productivityAdmin(w, r)
+	case "/api/admin/productivity/reset":
+		s.resetProductivity(w, r)
+	case "/api/admin/roles":
+		s.roleAdmin(w, r)
+	case "/api/admin/role-corrections":
+		s.roleCorrections(w, r)
+	case "/api/admin/export-roles":
+		s.exportRoles(w, r)
+	case "/api/admin/ranking-view":
+		s.rankingView(w, r)
 	case "/api/admin/ranking-settings":
 		s.rankingSettings(w, r)
 	case "/api/admin/device/delete":
 		s.deleteCollector(w, r)
+	case "/api/admin/apk/release", "/api/admin/apk/delete", "/api/admin/apk/history/clear", "/api/device/apk/catalog", "/api/device/apk/select", "/api/device/apk/enroll":
+		s.apkCatalogHandle(w, r)
 	case "/api/admin/apk/upload", "/api/admin/apk/deploy", "/api/admin/apk/cancel", "/api/device/apk", "/api/device/apk/status":
 		s.deployHandle(w, r)
 	case "/assets/app-icon.png":
@@ -290,6 +319,18 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		blob, e := webFiles.ReadFile("web/favicon.png")
 		if e != nil {
 			http.Error(w, "icone indisponivel", 500)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "public,max-age=86400")
+		_, _ = w.Write(blob)
+	case "/assets/seridoplast-h1.png":
+		if !s.admin(w, r) {
+			return
+		}
+		blob, e := webFiles.ReadFile("web/seridoplast-h1.png")
+		if e != nil {
+			http.Error(w, "logo indisponivel", 500)
 			return
 		}
 		w.Header().Set("Content-Type", "image/png")
@@ -340,7 +381,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 				return ""
 			}
 			return s.db.Token
-		}(), "addresses": localIPs(), "port": s.port, "devices": devices, "broadcasts": broadcasts, "lastDiscovery": s.lastDiscovery, "discoveryCount": s.discoveryCount, "actions": s.actionsForDisplayLocked(), "packages": s.db.Packages, "deployments": s.db.Deployments})
+		}(), "addresses": cachedLocalIPs(), "port": s.port, "devices": devices, "broadcasts": broadcasts, "lastDiscovery": s.lastDiscovery, "discoveryCount": s.discoveryCount, "actions": s.actionsForDisplayLocked(), "packages": s.db.Packages, "apkReleases": s.db.APKReleases, "deployments": s.db.Deployments})
 	case "/api/admin/device/command":
 		if !s.admin(w, r) {
 			return
@@ -357,7 +398,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		if !readJSON(w, r, &in) {
 			return
 		}
-		if in.Kind != "check_stable_update" {
+		if in.Kind != "check_stable_update" && in.Kind != "refresh_operator" {
 			fail(w, 400, "comando não permitido")
 			return
 		}
@@ -810,7 +851,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		// Save profiles periodically rather than writing the DB every 15 seconds.
 		persisted := s.db.Devices[in.ID]
 		if changed || d.NamePending != persisted.NamePending || d.ResetNamePending != persisted.ResetNamePending || d.Name != persisted.Name ||
-			d.MlogOperator != persisted.MlogOperator || d.LastMlogOperator != persisted.LastMlogOperator ||
+			d.MlogOperator != persisted.MlogOperator || d.LastMlogOperator != persisted.LastMlogOperator || d.BridgeVersion != persisted.BridgeVersion ||
 			(!d.LastSeenIsRecent(persisted.LastSeen, 2*time.Minute)) ||
 			(d.LastActivityAt != persisted.LastActivityAt) ||
 			len(d.LastObservations) != len(persisted.LastObservations) {
@@ -847,9 +888,16 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		commands := []FleetAction{}
+		commandsChanged := false
 		for i := range s.db.Actions {
 			a := &s.db.Actions[i]
-			if versionNumber(d.BridgeVersion) >= 30625 || a.Kind != "check_stable_update" || a.DeviceID != in.ID || a.Status == "acknowledged" {
+			if a.DeviceID != in.ID || a.Status == "acknowledged" {
+				continue
+			}
+			if a.Kind != "check_stable_update" && a.Kind != "refresh_operator" {
+				continue
+			}
+			if a.Kind == "check_stable_update" && versionNumber(d.BridgeVersion) >= 30625 {
 				continue
 			}
 			created, err := time.Parse(time.RFC3339, a.CreatedAt)
@@ -859,10 +907,11 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			if a.DeliveredAt == "" {
 				a.DeliveredAt = now
 				a.Status = "delivered"
+				commandsChanged = true
 			}
 			commands = append(commands, *a)
 		}
-		if len(commands) > 0 {
+		if commandsChanged {
 			_ = s.save()
 		}
 		reply(w, 200, map[string]interface{}{"ok": true, "broadcasts": alerts, "commands": commands, "deployment": s.deploymentForLocked(d),
@@ -1431,6 +1480,14 @@ func main() {
 		fatalStart(fmt.Sprintf("A porta %d já está ocupada por outro programa. Feche a versão antiga do painel antes de abrir esta central.\n\n%v", *port, e))
 		return
 	}
+	// Persistent diagnostic log for desktop and headless Windows operation.
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err == nil {
+		if f, err := os.OpenFile(filepath.Join(filepath.Dir(path), "central.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
+			log.SetOutput(f)
+			defer f.Close()
+			log.Printf("Central %s iniciada; porta %d; modo servidor=%v", centralVersion, *port, *headless)
+		}
+	}
 	server, e := newServer(path, *port)
 	if e != nil {
 		fatalStart("Não foi possível abrir o banco de observações: " + e.Error())
@@ -1445,7 +1502,8 @@ func main() {
 	}
 	fmt.Print("\nSERIDOPLAST | OBSERVACOES DE PEDIDOS\n\n")
 	fmt.Println("Painel no PC: http://127.0.0.1:" + strconv.Itoa(*port))
-	for _, ip := range localIPs() {
+	go refreshLocalIPs()
+	for _, ip := range cachedLocalIPs() {
 		fmt.Printf("Coletores: http://%s:%d\n", ip, *port)
 	}
 	fmt.Println("Mantenha este programa aberto. Dados salvos em:", path)
@@ -1455,12 +1513,15 @@ func main() {
 	go server.serveDiscovery()
 	go announceLAN()
 	go func() {
-		if err := http.Serve(listen, http.HandlerFunc(server.handle)); err != nil {
-			log.Printf("Servidor encerrado: %v", err)
+		srv := &http.Server{Handler: resilientHTTP(http.HandlerFunc(server.handle)), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 10 * time.Second}
+		if err := srv.Serve(listen); err != nil {
+			log.Fatalf("Servidor encerrado: %v", err)
 		}
 	}()
 	if *headless {
 		select {}
 	}
 	launchDesktop(server, *port)
+	// Keep the service available even if the browser closes or crashes.
+	select {}
 }

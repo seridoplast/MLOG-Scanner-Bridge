@@ -79,7 +79,7 @@ func panelWindowVisible() bool {
 		chars := make([]uint16, n+1)
 		getWindowText.Call(hwnd, uintptr(unsafe.Pointer(&chars[0])), uintptr(len(chars)))
 		title := strings.ToLower(string(utf16.Decode(chars[:n])))
-		if strings.Contains(title, "seridóplast") && strings.Contains(title, "central de operações") {
+		if strings.Contains(title, "seridóplast") && (strings.Contains(title, "central de operações") || strings.Contains(title, "ranking dos separadores") || strings.Contains(title, "ranking de produtividade") || strings.Contains(title, "ranking dos conferentes")) {
 			visible = true
 			return 0
 		}
@@ -143,6 +143,7 @@ func launchDesktop(_ *Server, port int) {
 		"--user-data-dir=" + profile,
 		"--no-first-run", "--no-default-browser-check", "--disable-background-mode",
 		"--disable-extensions", "--window-size=1360,900",
+		"--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
 	}
 	cmd := exec.Command(executable, args...)
 	// IMPORTANTE: não ocultar janela do Edge: o processo pai já é GUI.

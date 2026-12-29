@@ -25,6 +25,9 @@ type ProductivityEvent struct {
 	DeviceID  string `json:"deviceId,omitempty"`
 	Screen    string `json:"screen,omitempty"`
 	RankLogin string `json:"-"`
+	Role      string `json:"role,omitempty"`
+	RankName  string `json:"rankName,omitempty"`
+	RoleSince int64  `json:"roleSince,omitempty"`
 }
 type productivityBatch struct {
 	Events []ProductivityEvent `json:"events"`
@@ -76,7 +79,7 @@ func (s *Server) loadProductivity() error {
 			return fmt.Errorf("histórico de produtividade inválido na posição %d: %w", offset, err)
 		}
 		for _, e := range b.Events {
-			if e.At > s.db.DeletedCollectorBefore[e.DeviceID] && !s.productivityIDs[e.key()] {
+			if e.At > s.db.ProductivityResetAt && e.At > s.db.DeletedCollectorBefore[e.DeviceID] && !s.productivityIDs[e.key()] {
 				s.productivityIDs[e.key()] = true
 				s.productivity = append(s.productivity, e)
 			}
@@ -118,6 +121,7 @@ func (s *Server) appendProductivity(events []ProductivityEvent) error {
 		s.productivityIDs[e.key()] = true
 		s.productivity = append(s.productivity, e)
 	}
+	s.archiveProductivityBestEffort(events)
 	return nil
 }
 func validProductivity(e ProductivityEvent) bool {
@@ -174,12 +178,15 @@ func (s *Server) productivityIngest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		e.DeviceID = body.ID
+		e.Role, e.RankName, e.RoleSince = "", "", 0
+		e = classifyNoteScan(e)
+		e.Role, e.RankName, e.RoleSince = s.assignedRole(e.DeviceID, e.At)
 		if seen[e.ID] {
 			continue
 		}
 		seen[e.ID] = true
 		accepted = append(accepted, e.ID)
-		if e.At > s.db.DeletedCollectorBefore[body.ID] && !s.productivityIDs[e.key()] {
+		if e.At > s.db.ProductivityResetAt && e.At > s.db.DeletedCollectorBefore[body.ID] && !s.productivityIDs[e.key()] {
 			pending = append(pending, e)
 		}
 	}
@@ -254,6 +261,8 @@ type ProductivityDetail struct {
 	LastAt int64  `json:"lastAt"`
 }
 type productivityReport struct {
+	Conference    *productivityReport   `json:"conference,omitempty"`
+	ResetAt       int64                 `json:"resetAt"`
 	Completed     int                   `json:"completed"`
 	Sessions      []NoteSession         `json:"sessions"`
 	SessionsTotal int                   `json:"sessionsTotal"`
@@ -389,13 +398,24 @@ func (s *Server) productivityAdmin(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "período inválido")
 		return
 	}
+	// Take an immutable snapshot and release the lock before sorting and aggregating.
 	s.Lock()
+	snapshot := &Server{db: DB{RankingParticipants: copyFlags(s.db.RankingParticipants), RankingBlacklist: copyFlags(s.db.RankingBlacklist), RoleHistory: copyRoles(s.db.RoleHistory), RoleCorrections: append([]RoleCorrection(nil), s.db.RoleCorrections...)}, devices: make(map[string]Device, len(s.devices)), productivity: append([]ProductivityEvent(nil), s.productivity...)}
+	for id, d := range s.devices {
+		snapshot.devices[id] = d
+	}
+	resetAt := s.db.ProductivityResetAt
+	s.Unlock()
 	var result productivityReport
 	if r.URL.Query().Get("ranking") == "1" {
-		result = s.rankingReport(start, end, r.URL.Query().Get("operator"), r.URL.Query().Get("noteSearch"))
+		roster := r.URL.Query().Get("roster") == "1"
+		result = snapshot.roleReport("separator", start, end, r.URL.Query().Get("operator"), r.URL.Query().Get("noteSearch"), true, roster)
+		conf := snapshot.roleReport("checker", start, end, r.URL.Query().Get("operator"), r.URL.Query().Get("noteSearch"), true, roster)
+		conf.ResetAt = resetAt
+		result.Conference = &conf
 	} else {
-		result = s.productivityReport(start, end, r.URL.Query().Get("operator"))
+		result = snapshot.productivityReport(start, end, r.URL.Query().Get("operator"))
 	}
-	s.Unlock()
+	result.ResetAt = resetAt
 	reply(w, 200, result)
 }

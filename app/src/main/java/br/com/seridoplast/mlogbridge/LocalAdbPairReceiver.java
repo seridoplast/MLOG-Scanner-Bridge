@@ -13,7 +13,6 @@ import android.widget.Toast;
 final class LocalAdbPairReceiver {
     private LocalAdbPairReceiver() {}
     static void showPairing(Activity a) {
-        if (LocalAdbBridge.pairing()) { toast(a,"Pareamento em andamento. Aguarde o resultado."); return; }
         if (Build.VERSION.SDK_INT < 30) { toast(a,"ADB sem fio exige Android 11 ou superior."); return; }
         if(ZebraPassiveMode.enabled(a))return;
         if (Build.VERSION.SDK_INT >= 33 && a.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
