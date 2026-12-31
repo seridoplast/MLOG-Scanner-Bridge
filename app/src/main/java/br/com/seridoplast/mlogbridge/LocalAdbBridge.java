@@ -444,12 +444,14 @@ final class LocalAdbBridge {
         else {status="Conectado · operação sem confirmação";requestValidation();}
     }
     /** One atomic choice of backend for text+Enter; never replay uncertain operations. */
-    static boolean scan(String code)throws Exception{
+    static boolean scan(String code)throws Exception{return scan(code,()->true);}
+    static boolean scan(String code,java.util.function.BooleanSupplier guard)throws Exception{
         if(!AdbScanMode.supported(code)||pairing!=null)return false;
-        if(OfflineShell.ready())try{return OfflineShell.execute("SCAN:"+code);}
+        if(OfflineShell.ready())try{return OfflineShell.execute("SCAN:"+code,guard);}
         catch(OfflineShellProtocol.BeforeDispatch ex){if(!transportReady())throw ex;}
         // A fallback is allowed ONLY before the agent sent any operation byte.
-        return execute("/system/bin/input text '"+code+"' && sleep 0.11 && /system/bin/input keyevent 66",6000);
+        // Recheck on the ADB worker as well: a queued scan may outlive its focused field.
+        return execute("/system/bin/input text '"+code+"' && sleep 0.11 && /system/bin/input keyevent 66",6000,guard);
     }
     static boolean volume(int x,int y,int pause)throws Exception{
         if(x<1||x>4096||y<1||y>4096||pause<1||pause>99||pairing!=null)return false;
@@ -458,9 +460,10 @@ final class LocalAdbBridge {
         catch(OfflineShellProtocol.BeforeDispatch ex){if(!transportReady())throw ex;}
         return execute(VolumeRecoveryTarget.shellSequence(x,y,pause),6000);
     }
-    private static boolean execute(String fixed,long ms)throws Exception{
+    private static boolean execute(String fixed,long ms)throws Exception{return execute(fixed,ms,()->true);}
+    private static boolean execute(String fixed,long ms,java.util.function.BooleanSupplier guard)throws Exception{
         if(!transportReady())return false;
-        return submit(()->{if(!transportReady())return false;try{return command(manager,fixed,ms).contains("\n__BRIDGE_RC_0\n");}catch(Exception ex){operationFailure("ADB desconectado");throw ex;}},ms+1500);
+        return submit(()->{if(!transportReady()||!guard.getAsBoolean())return false;try{return command(manager,fixed,ms).contains("\n__BRIDGE_RC_0\n");}catch(Exception ex){operationFailure("ADB desconectado");throw ex;}},ms+1500);
     }
     // Legacy shell streams can throw IOException at normal EOF. Only accept explicit exit marker.
     private static String command(Manager m,String fixed,long ms)throws Exception{

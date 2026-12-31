@@ -14,6 +14,11 @@
         <package android:name="com.targetsistemas.target_mlog2" />
         <package android:name="com.hikrobotics.pdaservice" />
         <package android:name="com.pda.scanassist" />
+        <!-- Listar apenas aplicativos que podem ser abertos pelo operador. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -62,7 +67,7 @@
                 android:name="android.view.im"
                 android:resource="@xml/bridge_input_method" />
         </service>
-        <!-- Acessibilidade opcional, so MLOG. Autorizacao sempre pelo Android. -->
+        <!-- Acessibilidade: MLOG e apps de leitura explicitamente autorizados. -->
         <service
             android:name=".MlogFocusAccessibilityService"
             android:label="MLOG Bridge - foco inteligente"

@@ -580,8 +580,8 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
                     AccessibilityNodeInfo active=getRootInActiveWindow();
                     if(active==null || active.getPackageName()==null ||
                        !ScanCoordinator.TARGET.contentEquals(active.getPackageName())) {
-                        status("Leitura bloqueada: abra a conferencia do MLOG.");
-                        return;
+                        handleExternalScan(intent,active);
+                        return; // Never enter the MLOG productivity path.
                     }
                     String raw=ScannerProtocol.barcodeRaw(intent);
                     // Observações são vinculadas exclusivamente ao número do pedido
@@ -757,6 +757,66 @@ public final class MlogFocusAccessibilityService extends AccessibilityService {
                 if(!applied)status("Leitor nativo indisponivel; verifique o servico Hikrobot.");
             }
         }catch(RuntimeException e){status("Falha ao registrar o broadcast do scanner.");}
+    }
+
+    /** Non-MLOG input: focused editable field only, same local agent, no productivity. */
+    private void handleExternalScan(Intent intent,AccessibilityNodeInfo root){
+        CharSequence pkg=root==null?null:root.getPackageName();
+        if(ExternalScanSettings.route(this,pkg)!=ExternalScanPolicy.Route.EXTERNAL ||
+           !ScanCoordinator.isActive(this)){
+            status("Leitura bloqueada: abra o MLOG ou um aplicativo permitido.");
+            return;
+        }
+        try{
+            String target=pkg.toString();
+            AccessibilityNodeInfo field=externalFocusedField(root,target);
+            if(field==null){
+                status("Selecione um campo de leitura no aplicativo permitido.");
+                return;
+            }
+            if(recoveryPolicy.isRecovering()){
+                status("Recuperação em andamento. Bipe novamente.");
+                return;
+            }
+            ++recoveryEpoch;
+            if(adbBatchActive)stopAdbBatch("Aplicativo alterado: lote MLOG interrompido.");
+            if(adbScan!=null){
+                // Snapshot the identity of the focused node, not its text or barcode history.
+                // Re-evaluate permission, window and focus on the actual dispatch thread.
+                final long receivedAt=SystemClock.elapsedRealtime();
+                adbScan.scanExternal(ScannerProtocol.barcodeRaw(intent),()->{
+                    if(SystemClock.elapsedRealtime()-receivedAt>3000L ||
+                       instance!=this || !ScanCoordinator.isActive(this) ||
+                       ExternalScanSettings.route(this,target)!=ExternalScanPolicy.Route.EXTERNAL)return false;
+                    AccessibilityNodeInfo now=externalFocusedField(getRootInActiveWindow(),target);
+                    return now!=null && field.getWindowId()==now.getWindowId() && field.equals(now);
+                });
+            }
+            if(!LocalAdbBridge.ready())LocalAdbBridge.tick(this);
+        }catch(RuntimeException ex){
+            status("Campo de leitura indisponível. Bipe novamente.");
+        }
+    }
+
+    private AccessibilityNodeInfo externalFocusedField(AccessibilityNodeInfo root,String pkg){
+        try{
+            android.app.KeyguardManager lock=(android.app.KeyguardManager)getSystemService(KEYGUARD_SERVICE);
+            if(lock==null||lock.isKeyguardLocked()||root==null||root.getPackageName()==null||
+               !pkg.contentEquals(root.getPackageName()))return null;
+            AccessibilityNodeInfo node=root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if(node==null||node.getPackageName()==null||!pkg.contentEquals(node.getPackageName())||
+               node.getWindowId()!=root.getWindowId())return null;
+            return ExternalScanPolicy.safeField(node.isEditable(),node.isFocused(),node.isEnabled(),
+                node.isVisibleToUser(),node.isPassword(),node.getInputType())?node:null;
+        }catch(RuntimeException ignored){return null;}
+    }
+
+    // When external input is enabled, do not let a queued MLOG scan reach another app.
+    boolean isMlogActiveForScan(){
+        try{
+            AccessibilityNodeInfo root=getRootInActiveWindow();
+            return root!=null&&root.getPackageName()!=null&&ScanCoordinator.TARGET.contentEquals(root.getPackageName());
+        }catch(RuntimeException ex){return false;}
     }
 
     boolean canChangeDirectMode(){

@@ -716,6 +716,18 @@ public final class MainActivity extends Activity {
             .setTitle("Desconectar ADB?").setMessage("A leitura poderá parar até parear novamente.")
             .setPositiveButton("Desconectar",(dlg,w)->{LocalAdbBridge.disable(this);AdbWifiRecovery.clear(this);displayPage();})
             .setNegativeButton("Cancelar",null).show());
+        if(!ZebraPassiveMode.enabled(this) && !AccessibilityDirectMode.enabled(this)){
+            LinearLayout external=advancedCard(advanced);
+            sectionHeader(external,R.drawable.ui_scan,"Bipagem em outros apps");
+            boolean on=ExternalScanSettings.enabled(this);
+            java.util.Set<String> allowed=ExternalScanSettings.allowed(this);
+            subtitle(external,on?"Ativo · "+allowed.size()+" app(s) autorizado(s)":"Desativado · somente MLOG");
+            subtitle(external,"Digite em um campo selecionado. Leituras externas não entram no ranking.");
+            button(external,on?"Aplicativos permitidos":"Ativar e escolher aplicativos",!on,this::chooseExternalScanApps);
+            if(on)button(external,"Desativar outros apps",false,()->{
+                ExternalScanSettings.save(this,allowed,false);displayPage();
+            });
+        }
         LinearLayout recovery=advancedCard(advanced);
         sectionHeader(recovery,R.drawable.ui_wifi,"Recuperação automática");
         recoveryStatus=label(AdbWifiRecovery.status(this),13,muted,false);space(recovery,10);recovery.addView(recoveryStatus);
@@ -758,12 +770,50 @@ public final class MainActivity extends Activity {
             boolean on=!ZebraPassiveMode.enabled(this);
             MlogFocusAccessibilityService active=MlogFocusAccessibilityService.current();
             if(active!=null&&!active.canChangeDirectMode()){toast("Aguarde a conclusão das leituras.");return;}
-            if(on){prefs.edit().putBoolean("zebra_saved_adb",prefs.getBoolean(LocalAdbBridge.PREF,false)).putBoolean(ZebraPassiveMode.PREF,true).putBoolean(AccessibilityDirectMode.PREF,false).putBoolean(AdbScanMode.PREF,false).putBoolean(ZebraImeMode.PREF,false).putBoolean(NativeScannerController.PREF,false).apply();LocalAdbBridge.disable(this);}
+            if(on){prefs.edit().putBoolean(ExternalScanSettings.ENABLED,false).putBoolean("zebra_saved_adb",prefs.getBoolean(LocalAdbBridge.PREF,false)).putBoolean(ZebraPassiveMode.PREF,true).putBoolean(AccessibilityDirectMode.PREF,false).putBoolean(AdbScanMode.PREF,false).putBoolean(ZebraImeMode.PREF,false).putBoolean(NativeScannerController.PREF,false).apply();LocalAdbBridge.disable(this);}
             else {prefs.edit().putBoolean(ZebraPassiveMode.PREF,false).putBoolean(AdbScanMode.PREF,true).putBoolean(NativeScannerController.PREF,true).putBoolean(LocalAdbBridge.PREF,prefs.getBoolean("zebra_saved_adb",false)).apply();NativeScannerController.configure(this);LocalAdbBridge.retry(this);}
             MlogFocusAccessibilityService svc=MlogFocusAccessibilityService.current();if(svc!=null)svc.prepareAdb();displayPage();
         }));
         if(ZebraPassiveMode.enabled(this))subtitle(zebra,"DataWedge: saída por teclado + broadcast ZEBRA_SCAN.");
 
+    }
+    private void chooseExternalScanApps(){
+        java.util.Map<String,String> apps=new java.util.LinkedHashMap<>();
+        android.content.pm.PackageManager pm=getPackageManager();
+        Intent launcher=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        try{
+            for(android.content.pm.ResolveInfo info:pm.queryIntentActivities(launcher,0)){
+                if(info.activityInfo==null)continue;
+                String pkg=info.activityInfo.packageName;
+                if(!ExternalScanPolicy.authorizable(pkg))continue;
+                CharSequence name=info.loadLabel(pm);
+                apps.put(pkg,name==null?pkg:name.toString());
+            }
+        }catch(RuntimeException ignored){}
+        java.util.Set<String> saved=ExternalScanSettings.allowed(this);
+        // Preserve saved choices even if an app was temporarily disabled/uninstalled.
+        for(String pkg:saved)if(!apps.containsKey(pkg))apps.put(pkg,pkg);
+        if(apps.isEmpty()){toast("Nenhum aplicativo disponível para autorizar.");return;}
+        List<String> packages=new ArrayList<>(apps.keySet());
+        packages.sort((a,b)->{int cmp=apps.get(a).compareToIgnoreCase(apps.get(b));return cmp!=0?cmp:a.compareTo(b);});
+        String[] names=new String[packages.size()];
+        boolean[] checked=new boolean[packages.size()];
+        for(int i=0;i<packages.size();i++){
+            String pkg=packages.get(i);
+            names[i]=apps.get(pkg)+"\n"+pkg;
+            checked[i]=saved.contains(pkg);
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Aplicativos permitidos")
+            .setMultiChoiceItems(names,checked,(d,i,on)->checked[i]=on)
+            .setPositiveButton("Salvar",(d,w)->{
+                java.util.Set<String> chosen=new java.util.HashSet<>();
+                for(int i=0;i<packages.size();i++)if(checked[i])chosen.add(packages.get(i));
+                ExternalScanSettings.save(this,chosen,!chosen.isEmpty());
+                toast(chosen.isEmpty()?"Somente MLOG":"Bipagem externa ativada");
+                displayPage();
+            })
+            .setNegativeButton("Cancelar",null).show();
     }
     private void sectionHeader(LinearLayout dest,int drawable,String text){
         LinearLayout h=row();h.setGravity(Gravity.CENTER_VERTICAL);
@@ -808,7 +858,9 @@ public final class MainActivity extends Activity {
         rankStatus=label("Consultando…",12,muted,true);space(c,8);c.addView(rankStatus);
         rankBody=column();space(c,8);c.addView(rankBody);
         TextView expandRanking=action(rankExpanded?"Recolher ranking  ▴":"Expandir ranking completo  ▾",false,()->{});
-        c.addView(expandRanking);
+        LinearLayout.LayoutParams expandRankLp=new LinearLayout.LayoutParams(-1,-2);
+        expandRankLp.topMargin=dp(16);
+        c.addView(expandRanking,expandRankLp);
         expandRanking.setOnClickListener(v->{rankExpanded=!rankExpanded;expandRanking.setText(rankExpanded?"Recolher ranking  ▴":"Expandir ranking completo  ▾");renderRanking();});
         button(c,"Atualizar ranking",false,()->{nextRankRefresh=0;refreshRanking();});
         renderRanking();

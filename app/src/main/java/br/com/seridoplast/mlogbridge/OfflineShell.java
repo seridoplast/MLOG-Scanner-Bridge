@@ -91,9 +91,13 @@ final class OfflineShell {
             return attempted;
         }
     }
-    static boolean execute(String request)throws Exception{
+    static boolean execute(String request)throws Exception{return execute(request,()->true);}
+    static boolean execute(String request,java.util.function.BooleanSupplier guard)throws Exception{
         synchronized(RPC){
             Context c=app;if(c==null||!LocalAdbBridge.enabled(c)||!ready)throw new OfflineShellProtocol.BeforeDispatch(new IOException("Serviço local indisponível"));
+            // A health check may have held the RPC lock; validate focus after acquiring it.
+            // Cancellation is not a connection failure and must never trigger a fallback.
+            if(!guard.getAsBoolean())return false;
             try{return call(c,request,6500);}catch(Exception ex){boolean wasReady=ready;ready=false;missedProbes=2;if(wasReady){RESTART.healthy();LocalAdbBridge.agentUnavailable(c,ex.getClass().getSimpleName());}throw ex;}
         }
     }

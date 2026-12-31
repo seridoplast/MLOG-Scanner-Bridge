@@ -8,6 +8,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /** Local privileged input (detached service or authorized ADB); bounded serialized scan queue. */
 final class LocalAdbScanClient {
@@ -32,6 +33,19 @@ final class LocalAdbScanClient {
     /** No coalescing by barcode value: two deliberate reads must remain two. */
     boolean scan(String raw) {return scan(raw,null);}
     boolean scan(String raw,ProductivityLog.Event event) {
+        final boolean protectTarget=ExternalScanSettings.enabled(context);
+        return queueScan(raw,event,false,()->{
+            if(!protectTarget && !ExternalScanSettings.enabled(context))return true;
+            MlogFocusAccessibilityService svc=MlogFocusAccessibilityService.current();
+            return svc!=null && svc.isMlogActiveForScan();
+        });
+    }
+    boolean scanExternal(String raw,BooleanSupplier stillFocused){
+        // External barcodes are never classified, audited, or transmitted to the Central.
+        if(stillFocused==null)return false;
+        return queueScan(raw,null,true,stillFocused);
+    }
+    private boolean queueScan(String raw,ProductivityLog.Event event,boolean external,BooleanSupplier guard) {
         // O CMX pode anexar CR/LF/TAB/NUL ou marcadores invisiveis. O teste
         // de leitura mostra o codigo, mas o caminho Adb antigo recusava
         // o payload completo antes de digitar no Flutter.
@@ -56,7 +70,7 @@ final class LocalAdbScanClient {
             .edit().putLong("bridge_last_adb_scan_wall",System.currentTimeMillis()).apply();
         if(pending.incrementAndGet()>AdbScanMode.MAX_PENDING){
             pending.decrementAndGet();
-            ScanCoordinator.status(context,"Fila cheia. Leitura nao enviada; confira o MLOG.");
+            ScanCoordinator.status(context,external?"Fila cheia. Bipe novamente.":"Fila cheia. Leitura nao enviada; confira o MLOG.");
             if(product)ProductivityLog.audit(context,event,"failed");return false;
         }
         try {
@@ -70,12 +84,18 @@ final class LocalAdbScanClient {
                         return;
                     }
                     // Same acknowledgement as 4.0.4. Never retry an uncertain dispatch.
-                    delivered=LocalAdbBridge.scan(code);
-                    if(delivered)ProductivityLog.record(context,event);
-                    else ScanCoordinator.status(context,"Leitura sem confirmação. Confira o MLOG.");
+                    if(!guard.getAsBoolean()){
+                        ScanCoordinator.status(context,"Leitura cancelada: o aplicativo ou campo mudou.");
+                        return;
+                    }
+                    delivered=LocalAdbBridge.scan(code,guard);
+                    if(delivered){
+                        if(!external)ProductivityLog.record(context,event);
+                        else ScanCoordinator.status(context,"Leitura enviada ao aplicativo.");
+                    }else ScanCoordinator.status(context,external?"Leitura sem confirmação. Confira o campo.":"Leitura sem confirmação. Confira o MLOG.");
                 } catch(Exception ex) {
                     Log.w("MLOGBridge","ADB_REMOTE_COMMAND_FAILED",ex);
-                    ScanCoordinator.status(context,"Falha na injeção local. Confira o MLOG.");
+                    ScanCoordinator.status(context,external?"Falha na leitura. Confira o campo.":"Falha na injeção local. Confira o MLOG.");
                 } finally {
                     if(product&&!delivered)ProductivityLog.audit(context,event,"failed");
                     if(product)ProductivityLog.tick(context);
